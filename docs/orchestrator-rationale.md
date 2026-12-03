@@ -91,6 +91,8 @@ When a review did run, anything written here appears **after** the diff that was
 - If `.stride.md` has no `## after_goal` section, the hook bridge silently no-ops. The server's grace-window worker promotes the goal to Done automatically after the configured wait.
 - If the agent doesn't POST the result at all (older plugin versions), the same grace-window worker covers the gap. The goal transitions to Done after the wait expires with a synthetic attempt tagged `source: "after_goal_grace_worker"`.
 
+**Older `.stride.md` files.** A `.stride.md` that predates the `## after_goal` section keeps working without modification. The plugin's `hooks/stride-hook.sh` and `hooks/stride-hook.ps1` detect the `after_goal` entry in the response payload of `/complete` or `/mark_reviewed` and execute it automatically when present (W783/W784). `## after_goal` is not coupled to PR creation: other valid uses include posting to Slack with `curl`, archiving artifacts, kicking off a release pipeline, or running a project-level smoke test. *(Moved from Step 6 by W3006 to keep the skill under its byte budget.)*
+
 ## The Case for Tokens, and Why It Waits
 
 *Lifted from `skills/stride-workflow/SKILL.md`, Workflow Telemetry, What dispatch_count and duration_ms do and do not tell you.*

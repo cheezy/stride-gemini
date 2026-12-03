@@ -349,3 +349,70 @@ answer. Run C ended after one request.
 **R1 is settled: the gate's contract holds.** `hooks/stride-stop-gate.sh` and `.ps1` are unchanged apart from
 their headers, which now record this result in place of the unconfirmed-contract warning. **Re-measure** when a
 Gemini CLI release changes how `sendMessageStream` handles an `AfterAgent` decision.
+
+---
+
+## Addendum (W3006): how continuous mode waits on Gemini CLI — unmeasured
+
+stride 1.90.0 added continuous mode: when the Ready column is empty, or a completed task is waiting for human
+review, the agent waits for more work instead of stopping. The waiting is done by `hooks/stride-wait.sh` (and its
+PowerShell twin), which polls the server without spending model turns. The porting guide
+(`stride/docs/PORTING-continuous-mode.md`) asks each port to use the host's own way of waiting: a background command
+that wakes the agent when it exits, if the host has one; otherwise the script in the foreground, run again after
+each `no task yet` or `no decision yet`. It also warns never to make the wait window longer than the host's command
+time limit. This addendum records which way this extension uses, and why.
+
+### CLI version: unmeasured
+
+**No Gemini CLI was available to observe**: no `gemini` on `PATH` on the machine this was written on. No wait was
+timed against a real `run_shell_command`, and the manual test the task names (explore the host's command time limit
+with the wait window) could not be run. Nothing below is a runtime observation.
+
+### What this repository records
+
+- **A stop hook: yes.** `hooks/hooks.json` registers `AfterAgent` to `hooks/stride-stop-gate.sh`, which refuses
+  with a `{"decision":"deny"}` document on stdout (measured above, risk R1). So the porting guide's waiting record
+  and terminal state 5 apply here.
+- **A background command that wakes the agent: not recorded.** The custom-agent measurement above found a
+  custom-agent invocation blocks the turn and has no background mode; nothing here describes a shell command that
+  runs in the background and wakes the agent when it exits.
+- **The shell tool's time limit: not recorded.** The only timeouts recorded here are hook budgets (the entries'
+  timeouts in `hooks/hooks.json`), not the limit on a command the agent runs.
+- **Whether `GEMINI_SESSION_ID` reaches the agent's shell: not recorded.** The claim hook reads the hook payload's
+  `session_id` first; the continuous-mode writers run in the agent's shell and never see a payload.
+
+### Decisions
+
+- **The wait runs in the foreground** through `run_shell_command`, and the agent runs it again after each
+  `no task yet` or `no decision yet` (`skills/stride-workflow/optional-continuous-mode.md` § The Wait Loop). Each
+  window costs one model turn and nothing in between, which is what the porting guide allows when the host has no
+  background wake-up.
+- **The window default is 90 seconds, set in the scripts themselves** (`STRIDE_WAIT_WINDOW_S`; stride's default is
+  540). One window plus one request (`STRIDE_WAIT_MAX_TIME_S`, 15 seconds) is at most about 105 seconds, which stays
+  under a two-minute command limit if Gemini CLI has one. Setting it in the script means the agent never has to
+  type the variable for the default to hold. Every output line and exit code is stride's byte for byte.
+- **The activation marker is refreshed on every poll**, as stride does: this extension's skill gate refuses a
+  marker older than 4 hours, and a loop that waits for long stretches would otherwise lose the right to activate
+  its own sub-skills at the next claim. The script never creates the marker.
+- **The waiting record is written before every foreground run**, because a turn can still end between two windows
+  or when the host kills a run, and the AfterAgent gate would otherwise answer it with a `deny`.
+- **Session ids.** The helper and the waiting record carry `GEMINI_SESSION_ID`, else `CLAUDE_SESSION_ID`, when it is
+  identifier-shaped, else `unknown`. The gate reads the AfterAgent payload's `session_id`, else the same two
+  variables. When the writers recorded `unknown`, the gate's `unknown` rule (a waiting record at most 900 seconds
+  old) is the path that applies.
+- **`stop` removes the loop-state file instead of writing a halt record**, as in stride-copilot: this gate has no
+  terminal-state records (stride's states 1–4), and with no loop state and no held claim it permits a turn end.
+
+**Re-measure** when a Gemini CLI can be run, in a throwaway project with a test board and no real credentials:
+
+1. Run `STRIDE_WAIT_WINDOW_S=300 bash hooks/stride-wait.sh ready` against an empty Ready column through
+   `run_shell_command`, time it, and note whether the call returns, is killed, or is detached. Then set the default
+   to the longest window that returned, minus the 15-second request timeout. If the host limit is shorter than
+   105 seconds, lower `STRIDE_WAIT_WINDOW_S` until a window returns.
+2. Check whether `run_shell_command` can start a command in the background and wake the agent when it exits. If it
+   can, switch the wait loop to that and drop the per-window model turn.
+3. Check whether `printenv GEMINI_SESSION_ID` prints a value in the agent's shell, and whether it equals the
+   AfterAgent payload's `session_id`.
+4. Run the end-to-end check: run `/stride:work-continuously` with an empty Ready column, add a task, and confirm the
+   agent claims it without user input; then complete a `needs_review` task, approve it on the board, and confirm the
+   loop carries on.

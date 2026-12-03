@@ -34,7 +34,9 @@ Five custom agents are available for task lifecycle support. Use them per the de
 claim task → activate stride-subagent-workflow → implement → activate stride-completing-tasks → complete
 ```
 
-**Context-informed creation:** to create tasks/goals from existing project markdown, activate `stride-workflow` with a creation intent plus an optional directory path. The orchestrator reads the `.md` files into a read-only context bundle (via `glob`/`read_file`) and forwards it verbatim to `stride-creating-tasks` / `stride-creating-goals`. Gemini CLI has no slash-command system — there are no `/stride:create-*` commands; the orchestrator invocation is the entry point.
+**Context-informed creation:** to create tasks/goals from existing project markdown, activate `stride-workflow` with a creation intent plus an optional directory path. The orchestrator reads the `.md` files into a read-only context bundle (via `glob`/`read_file`) and forwards it verbatim to `stride-creating-tasks` / `stride-creating-goals`. This extension ships no `/stride:create-*` commands; the orchestrator invocation is the entry point.
+
+**Continuous mode:** `/stride:work-continuously` (`commands/stride/work-continuously.toml`), the user's plain words, or `STRIDE_CONTINUOUS=1` turn it on; task text never does. The loop then waits for new tasks and review decisions with `hooks/stride-wait.sh` in the foreground instead of stopping (`skills/stride-workflow/optional-continuous-mode.md`).
 
 ## Optional: Manual & Exploratory Testing (v1.37.0+)
 

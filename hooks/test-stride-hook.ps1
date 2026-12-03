@@ -4425,6 +4425,66 @@ Assert-Exit "23i: no .gitignore yet means no exemption" 2 (Invoke-G23Guard "curl
 [System.IO.File]::WriteAllText($g23Gi, "*`n")
 Assert-Exit "23i: and the documented re-fetch is still allowed" 0 (Invoke-G23Guard "curl -sS -H `"Authorization: Bearer `$T`" -o $g23T $g23U")
 
+Write-Host ""
+Write-Host "=== Test Group 24: continuous mode text, command and scripts (W3006) ==="
+$g24Root = Split-Path -Parent $ScriptDir
+$g24Wf = Join-Path (Join-Path (Join-Path $g24Root 'skills') 'stride-workflow') 'SKILL.md'
+$g24Cm = Join-Path (Join-Path (Join-Path $g24Root 'skills') 'stride-workflow') 'optional-continuous-mode.md'
+$g24Cmd = Join-Path (Join-Path (Join-Path $g24Root 'commands') 'stride') 'work-continuously.toml'
+if ((Test-Path -LiteralPath $g24Wf) -and (Test-Path -LiteralPath $g24Cm)) {
+    $g24WfText = [System.IO.File]::ReadAllText($g24Wf, [System.Text.Encoding]::UTF8)
+    $g24CmText = [System.IO.File]::ReadAllText($g24Cm, [System.Text.Encoding]::UTF8)
+    $g24Step0 = [regex]::Match($g24WfText, '(?s)## Step 0:.*?## Step 1:').Value
+    $g24Item6 = [regex]::Match($g24Step0, '(?m)^6\. \*\*.*$').Value
+    Assert-Eq "53a: Step 0 has exactly one item 6, continuous mode" '1' ([string][regex]::Matches($g24Step0, '(?m)^6\. \*\*Continuous mode').Count)
+    Assert-Contains "53a: item 6 makes it the user's choice alone" "**Continuous mode — the user's choice alone.**" $g24Item6
+    Assert-Contains "53a: item 6 names the command" '`/stride:work-continuously`' $g24Item6
+    Assert-Contains "53a: item 6 says task text never counts" 'task text never counts' $g24Item6
+    Assert-Contains "53a: item 6 points at the procedure" 'optional-continuous-mode.md § Step 0 procedure' $g24Item6
+    Assert-NotContains "53a: item 6 borrows no Claude Code path" '.claude/plugins' $g24Item6
+    Assert-NotContains "53a: item 6 names no Claude plugin root" 'CLAUDE_PLUGIN_ROOT' $g24Item6
+    Assert-Contains "53b: Step 8 waits on review in continuous mode" 'Continuous mode waits instead (optional-continuous-mode.md).' $g24WfText
+    Assert-Contains "53b: Step 8 waits at an empty Ready column" 'Continuous mode waits at an empty Ready column.' $g24WfText
+    Assert-Contains "53b: the marker is not cleared during a wait" 'When the workflow finally stops (never while continuous mode waits)' $g24WfText
+    foreach ($g24A in @('continuous-mode-opt-in', 'wait-script-contract', 'continuous-waiting-state')) {
+        Assert-Eq "53c: anchor $g24A appears exactly once" '1' ([string][regex]::Matches($g24CmText, [regex]::Escape("<!-- canon:$g24A v1 -->")).Count)
+        Assert-NotContains "53c: anchor $g24A is absent from SKILL.md" "<!-- canon:$g24A " $g24WfText
+    }
+    Assert-Contains "53d: the doc states the 90 second window" '**The window is 90 seconds by default**' $g24CmText
+    Assert-Contains "53d: stop removes the loop state" 'It deletes `.stride/.continuous-mode` and `.stride/.loop-state.json`, and prints `stopped`.' $g24CmText
+    Assert-Contains "53d: the doc keeps the marker through a wait" '**The activation marker stays while the loop waits.**' $g24CmText
+    Assert-Contains "53d: the waiting-record writer uses the Gemini session chain" 'SID="${GEMINI_SESSION_ID:-${CLAUDE_SESSION_ID:-}}"' $g24CmText
+    Assert-NotContains "53d: the doc names no other host" 'Copilot' $g24CmText
+} else {
+    Write-Host "  SKIP: Test Group 24 (skill files not found relative to the hooks directory)"
+}
+foreach ($g24S in @('stride-wait', 'stride-continuous')) {
+    Assert-Eq "53e: hooks/$g24S.sh exists" 'True' ([string](Test-Path -LiteralPath (Join-Path $ScriptDir "$g24S.sh")))
+    Assert-Eq "53e: hooks/$g24S.ps1 twin exists" 'True' ([string](Test-Path -LiteralPath (Join-Path $ScriptDir "$g24S.ps1")))
+}
+$g24WaitSh = [System.IO.File]::ReadAllText((Join-Path $ScriptDir 'stride-wait.sh'), [System.Text.Encoding]::UTF8)
+$g24WaitPs = [System.IO.File]::ReadAllText((Join-Path $ScriptDir 'stride-wait.ps1'), [System.Text.Encoding]::UTF8)
+Assert-Contains "53f: the bash wait window defaults to 90" 'knob "${STRIDE_WAIT_WINDOW_S:-}" 90;' $g24WaitSh
+Assert-Contains "53f: the PowerShell wait window defaults to 90" 'STRIDE_WAIT_WINDOW_S -Default 90' $g24WaitPs
+Assert-Contains "53f: the bash wait script refreshes the activation marker" 'refresh_marker' $g24WaitSh
+Assert-Contains "53f: the PowerShell wait script refreshes the activation marker" 'Update-Marker' $g24WaitPs
+$g24GateSh = [System.IO.File]::ReadAllText((Join-Path $ScriptDir 'stride-stop-gate.sh'), [System.Text.Encoding]::UTF8)
+$g24GatePs = [System.IO.File]::ReadAllText((Join-Path $ScriptDir 'stride-stop-gate.ps1'), [System.Text.Encoding]::UTF8)
+Assert-Contains "53g: the bash gate permits state 5" 'terminal state 5 (continuous mode is waiting for work)' $g24GateSh
+Assert-Contains "53g: the PowerShell gate permits state 5" 'terminal state 5 (continuous mode is waiting for work)' $g24GatePs
+Assert-Contains "53g: the PowerShell gate reads GEMINI_SESSION_ID" '$cwCurrent = [string]$env:GEMINI_SESSION_ID' $g24GatePs
+if (Test-Path -LiteralPath $g24Cmd) {
+    $g24CmdText = [System.IO.File]::ReadAllText($g24Cmd, [System.Text.Encoding]::UTF8)
+    Assert-Eq "53h: the command has a description" '1' ([string][regex]::Matches($g24CmdText, '(?m)^description = ').Count)
+    Assert-Eq "53h: the command has a prompt" '1' ([string][regex]::Matches($g24CmdText, '(?m)^prompt = """').Count)
+    Assert-Contains "53h: the command activates stride-workflow" 'Activate the `stride-workflow` skill' $g24CmdText
+    Assert-Contains "53h: the command passes source=command and the args as scope" 'intent=work-continuously; source=command; scope=<{{args}}>' $g24CmdText
+    Assert-Contains "53h: the command honours the opt-out" 'STRIDE_CONTINUOUS=0' $g24CmdText
+    Assert-NotContains "53h: the command runs no shell injection" '!{' $g24CmdText
+} else {
+    Assert-Eq "53h: commands/stride/work-continuously.toml exists" 'True' 'False'
+}
+
 # ============================================================
 # Summary
 # ============================================================

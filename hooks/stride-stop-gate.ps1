@@ -195,6 +195,138 @@ function Reset-BlockCounter {
     try { Remove-Item -LiteralPath $BlockCounterFile -Force -ErrorAction SilentlyContinue } catch { }
 }
 
+# --- Terminal state 5: continuous mode is waiting for work (W3006, ported from stride's W3002) ---
+# The shell half's comment states the full rule. In short: the waiting record
+# permits a stop only when the mode file belongs to this session, the record's
+# session_id equals the mode file's (and, for the 'unknown' sentinel, the record
+# is at most 900 seconds old), and no claim is held. Every rejection falls
+# through; the gate never deletes either file and never echoes their content. A
+# record that is ours but malformed is reported as unsanctioned, unless a claim
+# is held, when the held-claim rule decides. This port has no terminal-state
+# records (stride's states 1-4), so state 5 is self-contained here. The current
+# session is the AfterAgent payload's session_id, else GEMINI_SESSION_ID, else
+# CLAUDE_SESSION_ID (see the shell half).
+$ContinuousModeFile = Join-Path $ProjectDir '.stride/.continuous-mode'
+$ContinuousWaitingFile = Join-Path $ProjectDir '.stride/.continuous-waiting'
+if ((Test-Path -LiteralPath $ContinuousWaitingFile) -and (Test-Path -LiteralPath $ContinuousModeFile)) {
+    $cwCurrent = ''
+    if ($rawInput) {
+        try {
+            $cwIn = $rawInput | ConvertFrom-Json
+            if ($null -ne $cwIn -and $cwIn -is [PSCustomObject] -and
+                $cwIn.PSObject.Properties.Match('session_id').Count -gt 0 -and
+                $cwIn.session_id -is [string]) {
+                $cwCurrent = [string]$cwIn.session_id
+            }
+        } catch {
+            $cwCurrent = ''
+        }
+    }
+    if (-not $cwCurrent) { $cwCurrent = [string]$env:GEMINI_SESSION_ID }
+    if (-not $cwCurrent) { $cwCurrent = [string]$env:CLAUDE_SESSION_ID }
+
+    $cwModeSid = ''
+    try {
+        $cwModeRaw = (Get-Content -LiteralPath $ContinuousModeFile -Raw -ErrorAction Stop)
+        if ($cwModeRaw -and $cwModeRaw.TrimStart() -clike '{*') {
+            $cwMode = $cwModeRaw | ConvertFrom-Json
+            if ($null -ne $cwMode -and $cwMode -is [PSCustomObject] -and
+                $cwMode.PSObject.Properties.Match('session_id').Count -gt 0 -and
+                $cwMode.session_id -is [string] -and
+                ([string]$cwMode.session_id -cmatch '\A[A-Za-z0-9_-]+\z')) {
+                $cwModeSid = [string]$cwMode.session_id
+            }
+        }
+    } catch {
+        $cwModeSid = ''
+    }
+    $cwModeOurs = $false
+    if ($cwModeSid -ceq 'unknown') {
+        $cwModeOurs = $true
+    } elseif ($cwModeSid -and ($cwModeSid -ceq $cwCurrent)) {
+        $cwModeOurs = $true
+    }
+
+    if ($cwModeOurs) {
+        $cwHeld = $false
+        if (-not (Test-Path -LiteralPath $LoopStateFile) -and (Test-Path -LiteralPath $EnvCacheFile)) {
+            foreach ($cwLine in (Get-Content -LiteralPath $EnvCacheFile -ErrorAction SilentlyContinue)) {
+                if ($cwLine -cmatch "\ATASK_STATUS='in_progress'\z") { $cwHeld = $true }
+            }
+        }
+
+        # Validate the whole shape; identifier is required for 'review' and
+        # optional (absent or null) for 'ready'. It is validated, never printed.
+        $cwSid = ''
+        $cwEpoch = $null
+        try {
+            $cwRaw = (Get-Content -LiteralPath $ContinuousWaitingFile -Raw -ErrorAction Stop)
+            $cwRec = $null
+            if ($cwRaw -and $cwRaw.TrimStart() -clike '{*') { $cwRec = $cwRaw | ConvertFrom-Json }
+            if ($null -ne $cwRec -and $cwRec -is [PSCustomObject]) {
+                $cwProps = $cwRec.PSObject.Properties
+                $cwModeVal = ''
+                if ($cwProps.Match('mode').Count -gt 0 -and $cwRec.mode -is [string]) { $cwModeVal = [string]$cwRec.mode }
+                $cwIdentOk = $false
+                $cwHasIdent = ($cwProps.Match('identifier').Count -gt 0 -and $null -ne $cwRec.identifier)
+                if ($cwHasIdent) {
+                    $cwIdentOk = ($cwRec.identifier -is [string] -and
+                                  ([string]$cwRec.identifier -cmatch '\A[A-Za-z0-9_-]{1,64}\z'))
+                } else {
+                    $cwIdentOk = ($cwModeVal -ceq 'ready')
+                }
+                # recorded_at_epoch: a whole JSON number, not a string, in range.
+                $cwEpochOk = $false
+                if ($cwProps.Match('recorded_at_epoch').Count -gt 0 -and
+                    $null -ne $cwRec.recorded_at_epoch -and
+                    $cwRec.recorded_at_epoch -isnot [string] -and
+                    $cwRec.recorded_at_epoch -isnot [bool]) {
+                    # Any JSON number type (ConvertFrom-Json yields Int32, Int64,
+                    # Double or Decimal depending on host and spelling), held to
+                    # the bash twin's rule: a whole number in [0, 1e11).
+                    $cwEpochNum = $cwRec.recorded_at_epoch
+                    if (($cwEpochNum -is [int] -or $cwEpochNum -is [int64] -or
+                         $cwEpochNum -is [double] -or $cwEpochNum -is [decimal]) -and
+                        [double]$cwEpochNum -ge 0 -and [double]$cwEpochNum -lt 100000000000 -and
+                        [double]$cwEpochNum -eq [math]::Floor([double]$cwEpochNum)) {
+                        $cwEpochOk = $true
+                        $cwEpoch = [int64][double]$cwEpochNum
+                    }
+                }
+                if ($cwProps.Match('session_id').Count -gt 0 -and $cwRec.session_id -is [string] -and
+                    ([string]$cwRec.session_id -cmatch '\A[A-Za-z0-9_-]+\z') -and
+                    (($cwModeVal -ceq 'ready') -or ($cwModeVal -ceq 'review')) -and
+                    $cwIdentOk -and $cwEpochOk) {
+                    $cwSid = [string]$cwRec.session_id
+                }
+            }
+        } catch {
+            $cwSid = ''
+        }
+
+        if (-not $cwSid) {
+            if (-not $cwHeld) {
+                Reset-BlockCounter
+                Invoke-Permit -Reason 'the continuous-waiting record could not be parsed — this stop is unsanctioned'
+            }
+        } else {
+            $cwOk = $false
+            if ($cwSid -ceq $cwModeSid) {
+                if ($cwModeSid -ceq 'unknown') {
+                    $cwAge = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $cwEpoch
+                    if ($cwAge -ge 0 -and $cwAge -le 900) { $cwOk = $true }
+                } else {
+                    $cwOk = $true
+                }
+            }
+            if ($cwOk -and -not $cwHeld) {
+                Reset-BlockCounter
+                Invoke-Permit -Reason 'terminal state 5 (continuous mode is waiting for work)'
+            }
+        }
+    }
+}
+
 # --- Which of the two refusal conditions is in play ---------------------
 # W2183. Two conditions, the two sides of one file test, so MUTUALLY EXCLUSIVE
 # by construction and at most ONE API call either way. Before W2183 a turn that
@@ -486,10 +618,20 @@ if ($GateMode -eq 'held') {
     # `:` is the culture-sensitive time-separator placeholder, so on a host that
     # separates with `.` the ordinal comparison would sort `.` below `:` and an
     # expired claim would read as unexpired.
+    # ConvertFrom-Json on PowerShell 7 does NOT hand back the string the server
+    # sent: it recognises the ISO-8601 shape and yields a [DateTime], so taking
+    # only the string case left the expiry empty and permitted every held claim
+    # on pwsh 7 (found by hooks/test-stride-stop-gate.sh; stride and
+    # stride-copilot fixed the same gap). A DateTime is rendered back to the
+    # fixed-width UTC text the shell half compares.
     $heldExpiry = ''
-    if ((Test-HasProperty -Object $heldData -Name 'claim_expires_at') -and
-        $heldData.claim_expires_at -is [string]) {
-        $heldExpiry = $heldData.claim_expires_at
+    if (Test-HasProperty -Object $heldData -Name 'claim_expires_at') {
+        if ($heldData.claim_expires_at -is [string]) {
+            $heldExpiry = $heldData.claim_expires_at
+        } elseif ($heldData.claim_expires_at -is [DateTime]) {
+            $heldExpiry = ([DateTime]$heldData.claim_expires_at).ToUniversalTime().ToString(
+                "yyyy-MM-ddTHH:mm:ss'Z'", [System.Globalization.CultureInfo]::InvariantCulture)
+        }
     }
     if ($heldExpiry -cnotmatch '\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\z') {
         Reset-BlockCounter

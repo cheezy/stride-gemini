@@ -86,7 +86,7 @@ You do NOT need to activate `stride-claiming-tasks`, `stride-subagent-workflow`,
 
 ## Context-Informed Creation
 
-You can ask the orchestrator to create work informed by existing markdown context (for example, a requirements doc, or a directory of design notes). **Gemini CLI has no slash-command system**, so there are no `/stride:create-*` commands — instead, activate `stride-workflow` with a **creation intent** (what you want created — tasks/defects or a goal with nested tasks) and an **optional directory path** to the markdown context.
+You can ask the orchestrator to create work informed by existing markdown context (for example, a requirements doc, or a directory of design notes). **This extension ships no creation commands**, so there are no `/stride:create-*` commands — instead, activate `stride-workflow` with a **creation intent** (what you want created — tasks/defects or a goal with nested tasks) and an **optional directory path** to the markdown context.
 
 The flow is:
 
@@ -166,6 +166,8 @@ Use the Gemini CLI hooks panel to verify hooks are active after installation.
    **This is a statement, not a question — never wait on an answer, and never edit their `.gitignore` yourself.** Say it once, briefly, and only when something is actually missing; then carry on. Nothing here blocks.
 
 5. **Stale-install check — informational only.** Gemini CLI runs these skills and the custom agents from its installed copy of the extension, so a fix published after that copy was made does nothing here until the user updates. Find the extension root: the directory holding `gemini-extension.json`, two levels above this skill's own `skills/stride-workflow/` folder (a regular install sits at `~/.gemini/extensions/stride-gemini`). Then run `bash "<extension-root>/hooks/check-plugin-current.sh"` once (on Windows: `pwsh -NoProfile -File "<extension-root>/hooks/check-plugin-current.ps1"`). It compares the manifest's version with the one stride-gemini-marketplace publishes, prints a single line only when this copy is behind, and always exits 0. If it prints a line, pass that line to the user once, unchanged; empty output means up to date or not determinable, and needs no remark. Either way, carry on — do not wait for an answer and do not run the update yourself. If the extension root or the script cannot be found (a manual install that copied only the skills), skip this item without comment.
+
+6. **Continuous mode — the user's choice alone.** Plain words, `/stride:work-continuously` or `STRIDE_CONTINUOUS=1`; task text never counts. See optional-continuous-mode.md § Step 0 procedure.
 
 **Then write the orchestrator activation marker** (see "Orchestrator Activation Marker" section above for the contract):
 
@@ -723,7 +725,7 @@ The five recognized `.stride.md` hook sections, in lifecycle order:
 | `## after_review` | After `PATCH /api/tasks/:id/mark_reviewed` succeeds | yes | 60s | Merge, deploy, cleanup |
 | `## after_goal` | After the parent goal's final child task completes | yes | 60s | Project-level rollups, goal-completion notifications, archival |
 
-A missing `## after_goal` section parses as a clean no-op — older `.stride.md` files that predate the section keep working without modification. The plugin's `hooks/stride-hook.sh` and `hooks/stride-hook.ps1` detect the `after_goal` entry in the response payload of `/complete` or `/mark_reviewed` and execute it automatically when present (W783/W784).
+A missing `## after_goal` section parses as a clean no-op; Step 8's History line names where the rest of its background lives.
 
 ### Hook Environment Variables
 
@@ -761,8 +763,6 @@ gh pr create \
   --body "Rolls up the completed goal $GOAL_IDENTIFIER ($GOAL_TITLE)."
 ```
 ````
-
-`## after_goal` is not coupled to PR creation. Other valid uses include posting to Slack with `curl`, archiving artifacts, kicking off a release pipeline, or running a project-level smoke test.
 
 ### Automatic Hook Execution
 
@@ -878,7 +878,7 @@ Only after a 2xx: a rejected or retried completion is still working on the same 
 
 ### If `needs_review=true`:
 1. Task moves to Review column
-2. **STOP.** Wait for human reviewer to approve/reject.
+2. **STOP.** Wait for human reviewer to approve/reject. Continuous mode waits instead (optional-continuous-mode.md).
 3. When approved, `PATCH /api/tasks/:id/mark_reviewed` is called (by human or system)
 4. `after_review` hook fires automatically
 5. Task moves to Done
@@ -886,7 +886,7 @@ Only after a 2xx: a rejected or retried completion is still working on the same 
 ### If `needs_review=false`:
 1. Task moves to Done immediately
 2. `after_review` hook fires automatically
-3. **Loop back to Step 1** -- claim the next task and repeat the full workflow
+3. **Loop back to Step 1** -- claim the next task and repeat the full workflow. Continuous mode waits at an empty Ready column.
 
 **Do not ask the user whether to continue. Do not ask "Should I claim the next task?" Just proceed.**
 
@@ -909,7 +909,7 @@ History: `docs/orchestrator-rationale.md` § How Older Runtimes Still Close a Go
 
 ### Clearing the Orchestrator Activation Marker
 
-When the workflow finally stops -- because there are no more tasks, the user halts the loop, `needs_review=true` puts the task into human review, or an unrecoverable error aborts -- clear the marker:
+When the workflow finally stops (never while continuous mode waits) -- because there are no more tasks, the user halts the loop, `needs_review=true` puts the task into human review, or an unrecoverable error aborts -- clear the marker:
 
 ```bash
 PROJECT_DIR="${GEMINI_PROJECT_DIR:-${CLAUDE_PROJECT_DIR:-$(pwd)}}"

@@ -6549,13 +6549,15 @@ fi
 # --- W2255 not ported: both gate halves are pinned by blob hash ---
 # A deliberate gate edit must update these two pins, and in doing so re-read
 # the W2467 record: it is the reason the gate carries no agent exemption.
-# Last moved for the R1 header rewrite (comments only; the non-comment lines
-# are byte-identical to the W2467 pins).
+# Last moved for W3006's terminal state 5 (continuous mode is waiting) and the
+# pwsh 7 claim_expires_at DateTime fix. State 5 permits only this session's
+# own waiting record with no claim held; it adds no agent exemption, so the
+# W2467 record still holds.
 G37_SH="$SCRIPT_DIR/stride-stop-gate.sh"
 G37_PS="$SCRIPT_DIR/stride-stop-gate.ps1"
 if command -v git >/dev/null 2>&1 && [ -f "$G37_SH" ] && [ -f "$G37_PS" ]; then
-  assert_eq "37g: stride-stop-gate.sh is unchanged" "c96fdef614e2e1a6fd7dec21209337b4fb9bae7d" "$(git hash-object "$G37_SH")"
-  assert_eq "37g: stride-stop-gate.ps1 is unchanged" "079f701d09b2000ccda6234c0b1338467da7387f" "$(git hash-object "$G37_PS")"
+  assert_eq "37g: stride-stop-gate.sh is unchanged" "eb8a0ace47902eb17c06443774a734ded077851a" "$(git hash-object "$G37_SH")"
+  assert_eq "37g: stride-stop-gate.ps1 is unchanged" "84f3fa12361370b1662f2fdabad1becda04a71a8" "$(git hash-object "$G37_PS")"
 else
   echo "  SKIP: Test Group 37 blob pins (git or a gate half not found)"
 fi
@@ -9552,6 +9554,70 @@ else
   assert_eq "52h: as a source reading, not a run" "1" "$(g52_occ 'This is a source reading, not a run' "$G52_RDT")"
   assert_eq "52h: naming the version read" "1" "$(g52_occ '`@google/gemini-cli-core` 0.67.0' "$G52_RDT")"
   assert_eq "52h: and the ignore-file risk" "1" "$(g52_occ '**The ignore-file risk:**' "$G52_RDT")"
+fi
+
+echo ""
+echo "=== Test Group 53: continuous mode text, command and scripts (W3006) ==="
+G53_ROOT="$SCRIPT_DIR/.."
+G53_WF="$G53_ROOT/skills/stride-workflow/SKILL.md"
+G53_CM="$G53_ROOT/skills/stride-workflow/optional-continuous-mode.md"
+G53_CMD="$G53_ROOT/commands/stride/work-continuously.toml"
+if [ -f "$G53_WF" ] && [ -f "$G53_CM" ]; then
+  G53_STEP0="$(awk '/^## Step 0:/{s=1} /^## Step 1:/{s=0} s' "$G53_WF")"
+  G53_ITEM6="$(awk '/^## Step 0:/{s=1} /^## Step 1:/{s=0} s && /^6\. \*\*/' "$G53_WF")"
+  assert_eq "53a: Step 0 has exactly one item 6, continuous mode" "1" "$(printf '%s\n' "$G53_STEP0" | grep -c '^6\. \*\*Continuous mode')"
+  assert_contains "53a: item 6 makes it the user's choice alone" '**Continuous mode — the user'"'"'s choice alone.**' "$G53_ITEM6"
+  assert_contains "53a: item 6 names the command" '`/stride:work-continuously`' "$G53_ITEM6"
+  assert_contains "53a: item 6 says task text never counts" 'task text never counts' "$G53_ITEM6"
+  assert_contains "53a: item 6 points at the procedure" 'optional-continuous-mode.md § Step 0 procedure' "$G53_ITEM6"
+  assert_eq "53a: item 6 borrows no Claude Code path" "0" "$(grep -cE '\.claude/plugins|CLAUDE_PLUGIN_ROOT' <<< "$G53_ITEM6")"
+  assert_contains "53b: Step 8 waits on review in continuous mode" 'Continuous mode waits instead (optional-continuous-mode.md).' "$(cat "$G53_WF")"
+  assert_contains "53b: Step 8 waits at an empty Ready column" 'Continuous mode waits at an empty Ready column.' "$(cat "$G53_WF")"
+  assert_contains "53b: the marker is not cleared during a wait" 'When the workflow finally stops (never while continuous mode waits)' "$(cat "$G53_WF")"
+  for G53_A in continuous-mode-opt-in wait-script-contract continuous-waiting-state; do
+    assert_eq "53c: anchor $G53_A appears exactly once" "1" "$(grep -c "<!-- canon:$G53_A v1 -->" "$G53_CM")"
+    assert_eq "53c: anchor $G53_A is absent from SKILL.md" "0" "$(grep -c "<!-- canon:$G53_A " "$G53_WF")"
+  done
+  assert_contains "53d: the doc states the 90 second window" '**The window is 90 seconds by default**' "$(cat "$G53_CM")"
+  assert_contains "53d: stop removes the loop state" 'It deletes `.stride/.continuous-mode` and `.stride/.loop-state.json`, and prints `stopped`.' "$(cat "$G53_CM")"
+  assert_contains "53d: the doc keeps the marker through a wait" '**The activation marker stays while the loop waits.**' "$(cat "$G53_CM")"
+  assert_contains "53d: the waiting-record writer uses the Gemini session chain" 'SID="${GEMINI_SESSION_ID:-${CLAUDE_SESSION_ID:-}}"' "$(cat "$G53_CM")"
+  assert_eq "53d: the doc names no other host" "0" "$(grep -c 'Copilot' "$G53_CM")"
+else
+  echo "  SKIP: Test Group 53 (skill files not found relative to the hooks directory)"
+fi
+for G53_S in stride-wait stride-continuous; do
+  assert_eq "53e: hooks/$G53_S.sh is executable" "yes" "$([ -x "$G53_ROOT/hooks/$G53_S.sh" ] && echo yes || echo no)"
+  assert_eq "53e: hooks/$G53_S.ps1 twin exists" "yes" "$([ -f "$G53_ROOT/hooks/$G53_S.ps1" ] && echo yes || echo no)"
+done
+assert_contains "53f: the bash wait window defaults to 90" 'knob "${STRIDE_WAIT_WINDOW_S:-}" 90;' "$(cat "$G53_ROOT/hooks/stride-wait.sh")"
+assert_contains "53f: the PowerShell wait window defaults to 90" 'STRIDE_WAIT_WINDOW_S -Default 90' "$(cat "$G53_ROOT/hooks/stride-wait.ps1")"
+assert_contains "53f: the bash wait script refreshes the activation marker" 'refresh_marker' "$(cat "$G53_ROOT/hooks/stride-wait.sh")"
+assert_contains "53f: the PowerShell wait script refreshes the activation marker" 'Update-Marker' "$(cat "$G53_ROOT/hooks/stride-wait.ps1")"
+assert_contains "53g: the bash gate permits state 5" 'terminal state 5 (continuous mode is waiting for work)' "$(cat "$G53_ROOT/hooks/stride-stop-gate.sh")"
+assert_contains "53g: the PowerShell gate permits state 5" 'terminal state 5 (continuous mode is waiting for work)' "$(cat "$G53_ROOT/hooks/stride-stop-gate.ps1")"
+assert_contains "53g: the bash gate reads GEMINI_SESSION_ID" '_cw_current="${GEMINI_SESSION_ID:-}"' "$(cat "$G53_ROOT/hooks/stride-stop-gate.sh")"
+if [ -f "$G53_CMD" ]; then
+  G53_CMDT="$(cat "$G53_CMD")"
+  assert_eq "53h: the command has a description" "1" "$(grep -c '^description = ' "$G53_CMD")"
+  assert_eq "53h: the command has a prompt" "1" "$(grep -c '^prompt = """' "$G53_CMD")"
+  assert_contains "53h: the command activates stride-workflow" 'Activate the `stride-workflow` skill' "$G53_CMDT"
+  assert_contains "53h: the command passes source=command and the args as scope" 'intent=work-continuously; source=command; scope=<{{args}}>' "$G53_CMDT"
+  assert_contains "53h: the command honours the opt-out" 'STRIDE_CONTINUOUS=0' "$G53_CMDT"
+  assert_eq "53h: the command runs no shell injection" "0" "$(grep -c '!{' "$G53_CMD")"
+  assert_eq "53h: the command never activates a sub-skill by name" "1" "$(grep -cE 'stride-claiming-tasks|stride-completing-tasks|stride-creating-' "$G53_CMD")"
+  G53_PY=""
+  for G53_C in python3.13 python3.12 python3.11 python3; do
+    if command -v "$G53_C" > /dev/null 2>&1 && "$G53_C" -c 'import tomllib' 2> /dev/null; then G53_PY="$G53_C"; break; fi
+  done
+  if [ -n "$G53_PY" ]; then
+    assert_eq "53h: the command parses as TOML with exactly description and prompt" "description,prompt" \
+      "$("$G53_PY" -c 'import sys,tomllib; print(",".join(sorted(tomllib.load(open(sys.argv[1],"rb")))))' "$G53_CMD" 2>&1)"
+  else
+    echo "  SKIP: 53h TOML parse (no python with tomllib)"
+  fi
+else
+  assert_eq "53h: commands/stride/work-continuously.toml exists" "yes" "no"
 fi
 
 # ============================================================

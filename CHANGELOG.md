@@ -23,6 +23,67 @@ The audit also found **zero** GitHub releases without a matching tag, so the rec
 
 ## [Unreleased]
 
+### Added — continuous mode (port of stride 1.90.0, W3006)
+
+The workflow can now keep working instead of stopping when the Ready column is
+empty or a completed task is waiting for human review.
+
+- **Opt-in.** Only the user turns it on: the new `/stride:work-continuously`
+  command (`commands/stride/work-continuously.toml`), plain words, or
+  `STRIDE_CONTINUOUS=1`. `STRIDE_CONTINUOUS=0` or the user's no wins, and task
+  text never changes the mode. `hooks/stride-continuous.sh` and `.ps1` keep the
+  session-scoped `.stride/.continuous-mode` file that the skill and the
+  AfterAgent stop gate both read. The session id is `GEMINI_SESSION_ID`, else
+  `CLAUDE_SESSION_ID`, else `unknown`, the order the claim hook already uses.
+- **Waiting without model turns.** `hooks/stride-wait.sh` and `.ps1` poll for a
+  claimable task (`ready`) or a review decision (`review`) and print one line
+  per exit, byte for byte as stride's do. The token reaches curl on stdin, never
+  in argv. On Gemini CLI the wait runs in the foreground through
+  `run_shell_command` and is re-run after each `no task yet` / `no decision
+  yet`; the window default is 90 seconds (stride's is 540) because the shell
+  tool's time limit is not measured yet (`docs/HOOK_RESEARCH.md` § Addendum
+  (W3006)). Every poll refreshes the activation marker's `started_at`, as
+  stride's does, so a long wait never lets the skill gate's 4-hour window
+  expire; the script never creates the marker, and Step 8 no longer clears it
+  while the loop waits.
+- **Stop gate, terminal state 5.** `hooks/stride-stop-gate.sh` and `.ps1`
+  permit a turn end while this session's `.stride/.continuous-waiting` record
+  is valid and no claim is held, instead of answering with a `deny`. The
+  current session is the AfterAgent payload's `session_id`, else
+  `GEMINI_SESSION_ID`, else `CLAUDE_SESSION_ID`. The Group 37g blob pins moved
+  with the gate.
+- **Workflow.** New `skills/stride-workflow/optional-continuous-mode.md`
+  (Step 0, the wait loop, approval, rework, errors, the waiting record), with
+  the `continuous-mode-opt-in`, `wait-script-contract` and
+  `continuous-waiting-state` canon anchors; Step 0 item 6 and Step 8 point to
+  it. To keep `SKILL.md` under its byte budget, Step 6's notes on older
+  `.stride.md` files and other `## after_goal` uses moved to
+  `docs/orchestrator-rationale.md` § How Older Runtimes Still Close a Goal.
+- **The first extension command.** Gemini CLI loads TOML commands from an
+  extension's `commands/` folder, so the lines in `SKILL.md`, `README.md` and
+  `GEMINI.md` that said Gemini CLI has no slash-command system now say this
+  extension ships no `/stride:create-*` commands, which is what they meant.
+- **Tests.** New `hooks/test-stride-wait.*`, `hooks/test-stride-continuous.*`
+  and `hooks/test-stride-stop-gate.sh`, listed in `RELEASE.md`, plus Group 53
+  (bash) and Group 24 (PowerShell) in `hooks/test-stride-hook.*`.
+
+### Fixed
+
+- `hooks/stride-stop-gate.ps1` read `claim_expires_at` only as a string, but
+  PowerShell 7's `ConvertFrom-Json` turns an ISO-8601 value into a
+  `[DateTime]`, so the held-claim refusal permitted every held claim on pwsh 7
+  while the bash half refused. A `[DateTime]` is now rendered back to the same
+  UTC text (stride and stride-copilot had the same fix). Found by the new
+  `hooks/test-stride-stop-gate.sh`.
+
+### Not carried from stride 1.90.0
+
+- Background wake-up: Gemini CLI records no shell command that wakes the agent
+  when it exits, so the wait runs in the foreground.
+- The halt record on stop: this extension's gate reads no terminal-state
+  records, so `stop` removes `.stride/.loop-state.json` instead.
+- Dispatcher-mode rework: this extension has no dispatcher mode or task runner.
+
 ## [1.54.0] - 2026-11-09
 
 ### Added — task attachments are downloaded on claim and handed to the agents (port of stride W2522/W2523, G491)

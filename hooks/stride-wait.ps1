@@ -1,0 +1,239 @@
+# stride-wait.ps1 — PowerShell twin of stride-wait.sh. Wait for Stride work
+# without spending model turns.
+#
+# Usage:
+#   stride-wait.ps1 ready
+#   stride-wait.ps1 review <task-id> <completed-at>
+#
+# Same modes, knobs, output lines and exit codes as hooks/stride-wait.sh — see
+# that file's header for the full contract table. In short: one line on stdout
+# per exit; `<IDENTIFIER>` / `no task yet` (ready), `approved` /
+# `changes_requested` / `rejected` / `no decision yet` (review), `stopped` (0),
+# `auth failed (<code>)` (3), `config missing` (4), `error (<code>)` (5),
+# `usage: ...` (2).
+#
+# The token is read from .stride_auth.md as stride-hook.ps1 reads it and is
+# passed in a -Headers hashtable, never on a command line. Requests use
+# -MaximumRedirection 0 because Windows PowerShell 5.1 replays the
+# Authorization header across redirects (see stride-stop-gate.ps1 AC7).
+# Windows PowerShell 5.1 compatible.
+#
+# Gemini port (W3006): the default window is 90 s and the activation marker
+# refresh is kept — see stride-wait.sh's header.
+
+$ErrorActionPreference = 'Continue'
+
+$ProjectDir = $env:GEMINI_PROJECT_DIR
+if (-not $ProjectDir) { $ProjectDir = $env:CLAUDE_PROJECT_DIR }
+if (-not $ProjectDir) { $ProjectDir = (Get-Location).Path }
+$StrideDir = Join-Path $ProjectDir '.stride'
+$StopFile = Join-Path $StrideDir '.continuous-stop'
+$Marker = Join-Path $StrideDir '.orchestrator_active'
+$Usage = 'usage: stride-wait.sh ready | review <task-id> <completed-at>'
+
+function Exit-WithLine {
+    param([string]$Line, [int]$Code)
+    [Console]::Out.WriteLine($Line)
+    [Console]::Out.Flush()
+    exit $Code
+}
+
+function Get-Knob {
+    param([string]$Value, [int]$Default)
+    if (-not $Value) { return $Default }
+    if ($Value -notmatch '\A[0-9]+\z') { Exit-WithLine -Line $Usage -Code 2 }
+    if ($Value.Length -gt 9) { Exit-WithLine -Line $Usage -Code 2 }
+    return [int]$Value
+}
+
+function Resolve-StrideApiUrl {
+    $auth = Join-Path $ProjectDir '.stride_auth.md'
+    $url = ''
+    if (Test-Path -LiteralPath $auth) {
+        $line = Get-Content -LiteralPath $auth | Where-Object { $_ -match '\*\*API URL:\*\*' } | Select-Object -First 1
+        if ($line -and $line -match 'https?://[A-Za-z0-9._:/-]+') { $url = $Matches[0] }
+    }
+    return $url
+}
+
+function Resolve-StrideApiToken {
+    $auth = Join-Path $ProjectDir '.stride_auth.md'
+    $token = ''
+    if (Test-Path -LiteralPath $auth) {
+        $line = Get-Content -LiteralPath $auth | Where-Object { $_ -match '\*\*API Token:\*\*' } | Select-Object -First 1
+        if ($line -and $line -match '`([^`]+)`') { $token = $Matches[1] }
+    }
+    return $token
+}
+
+# YYYYMMDDHHMMSS plus a 6-digit fraction (20 chars), or '' when the value is
+# not a UTC timestamp. Equal-length digit strings compare ordinally.
+function ConvertTo-NormalTimestamp {
+    param([string]$Value)
+    if (-not $Value) { return '' }
+    $m = [regex]::Match($Value, '\A([0-9]{4})-([0-9]{2})-([0-9]{2})[T ]([0-9]{2}):([0-9]{2}):([0-9]{2})(\.([0-9]+))?(Z|\+00:00)?\z')
+    if (-not $m.Success) { return '' }
+    $base = ''
+    for ($i = 1; $i -le 6; $i++) { $base += $m.Groups[$i].Value }
+    $frac = $m.Groups[8].Value + '000000'
+    return $base + $frac.Substring(0, 6)
+}
+
+# The string value of .data.$Key, or ''.
+function Get-DataField {
+    param([string]$Body, [string]$Key)
+    if (-not $Body -or -not $Body.Trim()) { return '' }
+    try {
+        $obj = $Body | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        return ''
+    }
+    if ($null -eq $obj -or $obj -isnot [System.Management.Automation.PSCustomObject]) { return '' }
+    if ($obj.PSObject.Properties.Match('data').Count -eq 0) { return '' }
+    $data = $obj.data
+    if ($null -eq $data -or $data -isnot [System.Management.Automation.PSCustomObject]) { return '' }
+    if ($data.PSObject.Properties.Match($Key).Count -eq 0) { return '' }
+    $v = $data.$Key
+    if ($v -is [string]) { return $v }
+    # ConvertFrom-Json on PowerShell 7 turns an ISO string into a DateTime.
+    # Only a value that carried an offset (Kind Local) is shifted; a naive or
+    # Z-suffixed one is already UTC and is formatted as it stands.
+    if ($v -is [datetime]) {
+        if ($v.Kind -eq [DateTimeKind]::Local) { $v = $v.ToUniversalTime() }
+        return $v.ToString('yyyy-MM-ddTHH:mm:ss.ffffff', [Globalization.CultureInfo]::InvariantCulture)
+    }
+    return ''
+}
+
+function Update-Marker {
+    if (-not (Test-Path -LiteralPath $Marker)) { return }
+    try {
+        $now = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        $text = [IO.File]::ReadAllText($Marker)
+        $new = [regex]::Replace($text, '"started_at"\s*:\s*"[^"]*"', ('"started_at":"' + $now + '"'))
+        if ($new -eq $text -or $new.IndexOf('"started_at":"' + $now + '"') -lt 0) { return }
+        $tmp = $Marker + '.' + [Guid]::NewGuid().ToString('N').Substring(0, 6)
+        [IO.File]::WriteAllText($tmp, $new, (New-Object System.Text.UTF8Encoding $false))
+        Move-Item -LiteralPath $tmp -Destination $Marker -Force
+    } catch {
+        if ($tmp -and (Test-Path -LiteralPath $tmp)) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+# Returns @{ Code = '<3 digits>' or '000'; Body = '<text>' }.
+function Invoke-StrideGet {
+    param([string]$Uri)
+    $result = @{ Code = '000'; Body = '' }
+    try {
+        $resp = Invoke-WebRequest -Uri $Uri -Method Get -Headers @{ Authorization = "Bearer $script:Token" } `
+            -UserAgent 'curl/8.0 (stride-wait.ps1)' -UseBasicParsing -TimeoutSec $script:MaxTime `
+            -MaximumRedirection 0 -ErrorAction Stop
+        $result.Code = ([int]$resp.StatusCode).ToString()
+        $content = $resp.Content
+        if ($content -is [byte[]]) { $content = [Text.Encoding]::UTF8.GetString($content) }
+        $result.Body = [string]$content
+    } catch {
+        $code = 0
+        try {
+            if ($_.Exception.PSObject.Properties.Match('Response').Count -gt 0 -and
+                $null -ne $_.Exception.Response) {
+                $code = [int]$_.Exception.Response.StatusCode
+            }
+        } catch {
+            $code = 0
+        }
+        if ($code -gt 0) { $result.Code = $code.ToString() }
+    }
+    return $result
+}
+
+# --- arguments ---------------------------------------------------------------
+$Mode = ''
+if ($args.Count -ge 1) { $Mode = [string]$args[0] }
+$Completed = ''
+if ($Mode -eq 'ready') {
+    if ($args.Count -ne 1) { Exit-WithLine -Line $Usage -Code 2 }
+    $PathQ = '/api/tasks/next?response_view=slim'
+    $TimeoutLine = 'no task yet'
+} elseif ($Mode -eq 'review') {
+    if ($args.Count -ne 3) { Exit-WithLine -Line $Usage -Code 2 }
+    $TaskId = [string]$args[1]
+    # \A..\z, not ^..$: in .NET '$' also matches before a trailing newline.
+    if ($TaskId -cnotmatch '\A[A-Za-z0-9_-]+\z') { Exit-WithLine -Line $Usage -Code 2 }
+    $Completed = ConvertTo-NormalTimestamp -Value ([string]$args[2])
+    if (-not $Completed) { Exit-WithLine -Line $Usage -Code 2 }
+    $PathQ = "/api/tasks/$TaskId" + '?fields=review_status,reviewed_at'
+    $TimeoutLine = 'no decision yet'
+} else {
+    Exit-WithLine -Line $Usage -Code 2
+}
+
+$Window = Get-Knob -Value $env:STRIDE_WAIT_WINDOW_S -Default 90
+$Interval = Get-Knob -Value $env:STRIDE_WAIT_INTERVAL_S -Default 60
+$Jitter = Get-Knob -Value $env:STRIDE_WAIT_JITTER_S -Default 10
+$script:MaxTime = Get-Knob -Value $env:STRIDE_WAIT_MAX_TIME_S -Default 15
+if ($Window -lt 1 -or $Window -gt 3600 -or $Interval -lt 1 -or $script:MaxTime -lt 1) {
+    Exit-WithLine -Line $Usage -Code 2
+}
+
+# --- configuration -----------------------------------------------------------
+$Api = Resolve-StrideApiUrl
+$Api = $Api.TrimEnd('/')
+$script:Token = Resolve-StrideApiToken
+$protoOk = $false
+if ($Api -match '^https://.+') { $protoOk = $true }
+elseif ($Api -match '^http://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]*)?$') { $protoOk = $true }
+if (-not $script:Token -or -not $protoOk) { Exit-WithLine -Line 'config missing' -Code 4 }
+
+# --- one poll: 'none' (nothing yet), 'transient' (back off); exits on a result
+function Invoke-Poll {
+    $r = Invoke-StrideGet -Uri ($Api + $PathQ)
+    $script:LastCode = $r.Code
+    $c = $r.Code
+    if ($c -eq '000' -or $c -eq '429' -or $c -match '^5[0-9][0-9]$') { return 'transient' }
+    if ($c -eq '401' -or $c -eq '403') { Exit-WithLine -Line "auth failed ($c)" -Code 3 }
+    if ($c -eq '404') {
+        if ($Mode -eq 'ready') { return 'none' }
+        Exit-WithLine -Line "error ($c)" -Code 5
+    }
+    if ($c -notmatch '^2[0-9][0-9]$') { Exit-WithLine -Line "error ($c)" -Code 5 }
+    if ($Mode -eq 'ready') {
+        $id = Get-DataField -Body $r.Body -Key 'identifier'
+        if ($id -cmatch '\A[A-Za-z0-9_-]+\z') { Exit-WithLine -Line $id -Code 0 }
+        return 'none'
+    }
+    $status = Get-DataField -Body $r.Body -Key 'review_status'
+    if (@('approved', 'changes_requested', 'rejected') -cnotcontains $status) { return 'none' }
+    $at = ConvertTo-NormalTimestamp -Value (Get-DataField -Body $r.Body -Key 'reviewed_at')
+    if (-not $at) { return 'none' }
+    if ([string]::CompareOrdinal($at, $Completed) -gt 0) { Exit-WithLine -Line $status -Code 0 }
+    return 'none'
+}
+
+# --- loop: first poll immediately, never sleep past the window ---------------
+$clock = [Diagnostics.Stopwatch]::StartNew()
+$fails = 0
+while ($true) {
+    if (Test-Path -LiteralPath $StopFile) { Exit-WithLine -Line 'stopped' -Code 0 }
+    Update-Marker
+    $outcome = Invoke-Poll
+    if ($outcome -eq 'none') {
+        $fails = 0
+        $delay = $Interval
+    } else {
+        $fails++
+        $step = $fails - 1
+        if ($step -gt 3) { $step = 3 }
+        $delay = $Interval * [int][Math]::Pow(2, $step)
+        [Console]::Error.WriteLine("stride-wait: transient error ($script:LastCode), backing off ${delay}s")
+    }
+    $left = $Window - [int][Math]::Floor($clock.Elapsed.TotalSeconds)
+    if ($left -le 0) { Exit-WithLine -Line $TimeoutLine -Code 0 }
+    if ($Jitter -gt 0) { $delay += Get-Random -Minimum 0 -Maximum ($Jitter + 1) }
+    if ($delay -gt $left) { $delay = $left }
+    while ($delay -gt 0) {
+        if (Test-Path -LiteralPath $StopFile) { Exit-WithLine -Line 'stopped' -Code 0 }
+        Start-Sleep -Seconds 1
+        $delay--
+    }
+}
