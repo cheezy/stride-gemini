@@ -401,6 +401,12 @@ try {
         -Env @{ STRIDE_WAIT_INTERVAL_S = '2'; STRIDE_WAIT_WINDOW_S = '20' } -Responses '!503 {}', '200 {"data":{"identifier":"W7"}}'
     Assert-Eq "$c (5xx with the header logs the backoff)" 1 ([regex]::Matches($r['ps1'].Err, 'backing off')).Count
     Assert-True "$c (5xx with the header waits the backoff)" ($r['ps1'].Elapsed -ge 2)
+    # Held for the whole wait, so only the success branch's skip rule could let
+    # it through: a 5xx never skips the backoff, however long it was held.
+    $r = Test-Case -Label "$c (a held 5xx with the header still backs off)" -WaitArgs 'ready' -ExpectOut 'W7' -ExpectCode 0 -ExpectCalls 2 `
+        -Env @{ STRIDE_WAIT_LONG_POLL_S = '2'; STRIDE_WAIT_INTERVAL_S = '4'; STRIDE_WAIT_WINDOW_S = '30' } -Responses '+503 {}', '200 {"data":{"identifier":"W7"}}'
+    Assert-True "$c (a held 5xx with the header waits the backoff)" ($r['ps1'].Elapsed -ge 6)
+    if ($r.ContainsKey('sh')) { Assert-True "$c (a held 5xx with the header waits the backoff in bash too)" ($r['sh'].Elapsed -ge 6) }
     # With no hold requested (a zero knob, or review mode) the header alone never
     # skips the interval: the server sends it on every /next answer.
     $null = Test-Case -Label "$c (a zero knob with the header keeps the interval)" -WaitArgs 'ready' -ExpectOut 'no task yet' `

@@ -390,6 +390,13 @@ test_long_poll() {
   assert_eq "$label: 5xx with the header" "W7" "$OUT"
   assert_true "$label: 5xx with the header still backs off" [ "$ELAPSED" -ge 2 ]
   assert_eq "$label: 5xx with the header logs the backoff" 1 "$(grep -c 'backing off' "$STUB/stderr")"
+  # Held for the whole wait, so only the success branch's skip rule could let
+  # it through: a 5xx never skips the backoff, however long it was held.
+  new_project
+  respond '+503 {}' '200 {"data":{"identifier":"W7"}}'
+  T_LONG_POLL=2 T_INTERVAL=4 T_WINDOW=30 run_wait ready
+  assert_eq "$label: a held 5xx with the header" "W7|2" "$OUT|$CALLS"
+  assert_true "$label: a held 5xx with the header still backs off" [ "$ELAPSED" -ge 6 ]
 
   # With no hold requested (a zero knob, or review mode) the header alone never
   # skips the interval: the server sends it on every /next answer.
