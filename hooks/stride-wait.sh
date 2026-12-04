@@ -5,8 +5,8 @@
 #   stride-wait.sh ready
 #   stride-wait.sh review <task-id> <completed-at>
 #
-# `ready` polls GET /api/tasks/next?response_view=slim and exits as soon as a
-# task is claimable. `review` polls GET /api/tasks/<task-id> and exits once the
+# `ready` polls GET /api/tasks/next?response_view=slim&wait=50 and exits as
+# soon as a task is claimable. `review` polls GET /api/tasks/<task-id> and exits once the
 # task carries a review decision whose reviewed_at is LATER than <completed-at>
 # (an older decision belongs to an earlier round and is ignored).
 #
@@ -32,11 +32,23 @@
 # An identifier is printed only when it matches ^[A-Za-z0-9_-]+$; anything
 # else in a response is treated as "nothing yet".
 #
+# Long poll (ready mode only). The request carries wait=<N> (N = the long-poll
+# knob, clamped to the seconds left in the window) and the request timeout is
+# raised to N + STRIDE_WAIT_MAX_TIME_S so a held request is never cut off. A
+# server that long-polls answers with the header `x-stride-wait: 1`; when it
+# does, the answer is "nothing yet", and the server held the request for at
+# least half of N, the next poll goes out at once instead of after the
+# interval. An older server ignores the parameter and sends no header, so the
+# interval applies as before; an answer that comes back too fast (a proxy, or
+# a server answering at once) also keeps the interval, so the loop never
+# spins. 429, 5xx and transport errors keep the backoff whatever the header.
+#
 # Knobs (environment; non-digits exit 2):
 #   STRIDE_WAIT_WINDOW_S    total wait before giving up      (default 90, 1..3600)
 #   STRIDE_WAIT_INTERVAL_S  seconds between polls            (default 60, >= 1)
 #   STRIDE_WAIT_JITTER_S    extra random 0..N seconds a poll (default 10)
 #   STRIDE_WAIT_MAX_TIME_S  per-request timeout              (default 15)
+#   STRIDE_WAIT_LONG_POLL_S ready-mode wait=, 0 turns it off (default 50, 0..50)
 #   STRIDE_WAIT_NO_JQ=1     force the sed parser (tests)
 #
 # Every poll rewrites started_at in .stride/.orchestrator_active (only when
@@ -157,18 +169,25 @@ refresh_marker() {
   return 0
 }
 
-# http_get <path> — sets CODE (000 on a transport error) and leaves the body in
-# $BODY_FILE. The token reaches curl only on stdin.
+# http_get <path> <max-time> — sets CODE (000 on a transport error) and
+# LONG_POLLED (1 when the response carried `x-stride-wait: 1`), and leaves the
+# body in $BODY_FILE. The token reaches curl only on stdin.
 http_get() {
   : > "$BODY_FILE"
   : > "$CODE_FILE"
+  : > "$HDR_FILE"
   printf 'Authorization: Bearer %s\n' "$TOKEN" | curl -q -s --globoff --proto "$PROTO" \
-    --max-time "$MAX_TIME" -A "$UA" -H @- -w '%{stderr}%{http_code}' \
+    --max-time "$2" -A "$UA" -H @- -D "$HDR_FILE" -w '%{stderr}%{http_code}' \
     -o "$BODY_FILE" "$API$1" 2> "$CODE_FILE"
   local _rc=$?
   CODE=$(tr -cd '0-9' < "$CODE_FILE" | cut -c1-3)
   if [ "$_rc" -ne 0 ] || [ -z "$CODE" ]; then
     CODE=000
+  fi
+  LONG_POLLED=0
+  # Any element of a comma-separated value equal to 1, matching stride-wait.ps1.
+  if tr -d '\r' < "$HDR_FILE" | grep -iqE '^x-stride-wait:([^,]*,)*[[:space:]]*1[[:space:]]*(,.*)?$'; then
+    LONG_POLLED=1
   fi
 }
 
@@ -196,11 +215,15 @@ knob "${STRIDE_WAIT_WINDOW_S:-}" 90; WINDOW=$KNOB
 knob "${STRIDE_WAIT_INTERVAL_S:-}" 60; INTERVAL=$KNOB
 knob "${STRIDE_WAIT_JITTER_S:-}" 10; JITTER=$KNOB
 knob "${STRIDE_WAIT_MAX_TIME_S:-}" 15; MAX_TIME=$KNOB
+knob "${STRIDE_WAIT_LONG_POLL_S:-}" 50; LONG_POLL=$KNOB
 # Leading zeros would read as octal in $(( )); 10# keeps them decimal.
 WINDOW=$((10#$WINDOW)); INTERVAL=$((10#$INTERVAL)); JITTER=$((10#$JITTER)); MAX_TIME=$((10#$MAX_TIME))
-if [ "$WINDOW" -lt 1 ] || [ "$WINDOW" -gt 3600 ] || [ "$INTERVAL" -lt 1 ] || [ "$MAX_TIME" -lt 1 ]; then
+LONG_POLL=$((10#$LONG_POLL))
+# The server takes wait=1..50 and answers anything else with a 422.
+if [ "$WINDOW" -lt 1 ] || [ "$WINDOW" -gt 3600 ] || [ "$INTERVAL" -lt 1 ] || [ "$MAX_TIME" -lt 1 ] || [ "$LONG_POLL" -gt 50 ]; then
   finish "$USAGE" 2
 fi
+[ "$MODE" = ready ] || LONG_POLL=0
 
 HAS_JQ=0
 if [ "${STRIDE_WAIT_NO_JQ:-}" != 1 ] && command -v jq >/dev/null 2>&1; then HAS_JQ=1; fi
@@ -228,11 +251,22 @@ UA="curl/$UA"
 TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/stride-wait.XXXXXX" 2>/dev/null) || finish 'config missing' 4
 BODY_FILE="$TMP_DIR/body"
 CODE_FILE="$TMP_DIR/code"
+HDR_FILE="$TMP_DIR/headers"
 
 # --- one poll ----------------------------------------------------------------
 # Returns 0 for "nothing yet", 1 for transient (back off); exits on a result.
 poll_once() {
-  http_get "$PATH_Q"
+  local _path="$PATH_Q" _max="$MAX_TIME"
+  WAIT_S=0
+  if [ "$LONG_POLL" -gt 0 ]; then
+    # Never ask the server to hold the request past the window.
+    WAIT_S=$((WINDOW - SECONDS))
+    [ "$WAIT_S" -le "$LONG_POLL" ] || WAIT_S=$LONG_POLL
+    [ "$WAIT_S" -ge 1 ] || WAIT_S=1
+    _path="$PATH_Q&wait=$WAIT_S"
+    _max=$((MAX_TIME + WAIT_S))
+  fi
+  http_get "$_path" "$_max"
   case "$CODE" in
     000 | 429 | 5??) return 1 ;;
     401 | 403) finish "auth failed ($CODE)" 3 ;;
@@ -261,9 +295,19 @@ FAILS=0
 while :; do
   [ -f "$STOP_FILE" ] && finish 'stopped' 0
   refresh_marker
+  POLL_START=$SECONDS
   if poll_once; then
     FAILS=0
     DELAY=$INTERVAL
+    # The server held the request and found nothing: ask again at once. An
+    # answer faster than half the wait keeps the interval, so a server or a
+    # proxy that answers at once every time can never make this loop spin.
+    # Only a poll that asked for a hold counts: the server sends the header on
+    # every /next answer, so with no wait= (review mode, or a zero knob) the
+    # header alone must never skip the interval.
+    if [ "$WAIT_S" -gt 0 ] && [ "$LONG_POLLED" = 1 ] && [ $((SECONDS - POLL_START)) -ge $(((WAIT_S + 1) / 2)) ]; then
+      DELAY=0
+    fi
   else
     FAILS=$((FAILS + 1))
     STEP=$((FAILS - 1)); [ "$STEP" -le 3 ] || STEP=3
@@ -272,7 +316,7 @@ while :; do
   fi
   LEFT=$((WINDOW - SECONDS))
   [ "$LEFT" -gt 0 ] || finish "$TIMEOUT_LINE" 0
-  if [ "$JITTER" -gt 0 ]; then DELAY=$((DELAY + RANDOM % (JITTER + 1))); fi
+  if [ "$JITTER" -gt 0 ] && [ "$DELAY" -gt 0 ]; then DELAY=$((DELAY + RANDOM % (JITTER + 1))); fi
   [ "$DELAY" -le "$LEFT" ] || DELAY=$LEFT
   # Sleep in 1 s steps so the stop file is honoured promptly.
   while [ "$DELAY" -gt 0 ]; do

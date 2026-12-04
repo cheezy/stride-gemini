@@ -12,6 +12,11 @@
 # `auth failed (<code>)` (3), `config missing` (4), `error (<code>)` (5),
 # `usage: ...` (2).
 #
+# Ready mode long-polls the same way: wait=<N> (STRIDE_WAIT_LONG_POLL_S,
+# default 50, 0 turns it off, clamped to the window), a timeout of N plus
+# STRIDE_WAIT_MAX_TIME_S, and no sleep after a "nothing yet" answer that
+# carried `x-stride-wait: 1` and was held for at least half of N.
+#
 # The token is read from .stride_auth.md as stride-hook.ps1 reads it and is
 # passed in a -Headers hashtable, never on a command line. Requests use
 # -MaximumRedirection 0 because Windows PowerShell 5.1 replays the
@@ -120,24 +125,57 @@ function Update-Marker {
     }
 }
 
-# Returns @{ Code = '<3 digits>' or '000'; Body = '<text>' }.
+# True when a response carries `x-stride-wait: 1` — the server's sign that it
+# long-polls. Reads the three header shapes this script can meet: PowerShell
+# 7's HttpResponseMessage headers (TryGetValues) on an error status, its
+# string-array dictionary on success, and Windows PowerShell 5.1's string
+# collections on either. Anything unreadable is "no header".
+function Test-LongPollHeader {
+    param($Response)
+    if ($null -eq $Response) { return $false }
+    $vals = @()
+    try {
+        $h = $Response.Headers
+        if ($null -eq $h) { return $false }
+        if ($h.PSObject.Methods.Match('TryGetValues').Count -gt 0) {
+            $found = $null
+            if ($h.TryGetValues('x-stride-wait', [ref]$found)) { $vals = @($found) }
+        } else {
+            $v = $h['x-stride-wait']
+            if ($null -ne $v) { $vals = @($v) }
+        }
+    } catch {
+        return $false
+    }
+    foreach ($v in $vals) {
+        foreach ($part in ([string]$v -split ',')) { if ($part.Trim() -eq '1') { return $true } }
+    }
+    return $false
+}
+
+# Returns @{ Code = '<3 digits>' or '000'; Body = '<text>'; LongPolled = bool }.
+# $TimeoutSec covers the long-poll wait as well as the request itself.
 function Invoke-StrideGet {
-    param([string]$Uri)
-    $result = @{ Code = '000'; Body = '' }
+    param([string]$Uri, [int]$TimeoutSec)
+    $result = @{ Code = '000'; Body = ''; LongPolled = $false }
     try {
         $resp = Invoke-WebRequest -Uri $Uri -Method Get -Headers @{ Authorization = "Bearer $script:Token" } `
-            -UserAgent 'curl/8.0 (stride-wait.ps1)' -UseBasicParsing -TimeoutSec $script:MaxTime `
+            -UserAgent 'curl/8.0 (stride-wait.ps1)' -UseBasicParsing -TimeoutSec $TimeoutSec `
             -MaximumRedirection 0 -ErrorAction Stop
         $result.Code = ([int]$resp.StatusCode).ToString()
+        $result.LongPolled = Test-LongPollHeader -Response $resp
         $content = $resp.Content
         if ($content -is [byte[]]) { $content = [Text.Encoding]::UTF8.GetString($content) }
         $result.Body = [string]$content
     } catch {
+        # The usual long-poll answer is a 404, which Invoke-WebRequest throws
+        # on, so the header has to be read from the exception's response.
         $code = 0
         try {
             if ($_.Exception.PSObject.Properties.Match('Response').Count -gt 0 -and
                 $null -ne $_.Exception.Response) {
                 $code = [int]$_.Exception.Response.StatusCode
+                $result.LongPolled = Test-LongPollHeader -Response $_.Exception.Response
             }
         } catch {
             $code = 0
@@ -172,9 +210,12 @@ $Window = Get-Knob -Value $env:STRIDE_WAIT_WINDOW_S -Default 90
 $Interval = Get-Knob -Value $env:STRIDE_WAIT_INTERVAL_S -Default 60
 $Jitter = Get-Knob -Value $env:STRIDE_WAIT_JITTER_S -Default 10
 $script:MaxTime = Get-Knob -Value $env:STRIDE_WAIT_MAX_TIME_S -Default 15
-if ($Window -lt 1 -or $Window -gt 3600 -or $Interval -lt 1 -or $script:MaxTime -lt 1) {
+$LongPoll = Get-Knob -Value $env:STRIDE_WAIT_LONG_POLL_S -Default 50
+# The server takes wait=1..50 and answers anything else with a 422.
+if ($Window -lt 1 -or $Window -gt 3600 -or $Interval -lt 1 -or $script:MaxTime -lt 1 -or $LongPoll -gt 50) {
     Exit-WithLine -Line $Usage -Code 2
 }
+if ($Mode -ne 'ready') { $LongPoll = 0 }
 
 # --- configuration -----------------------------------------------------------
 $Api = Resolve-StrideApiUrl
@@ -187,8 +228,21 @@ if (-not $script:Token -or -not $protoOk) { Exit-WithLine -Line 'config missing'
 
 # --- one poll: 'none' (nothing yet), 'transient' (back off); exits on a result
 function Invoke-Poll {
-    $r = Invoke-StrideGet -Uri ($Api + $PathQ)
+    $path = $PathQ
+    $timeout = $script:MaxTime
+    $script:WaitS = 0
+    if ($LongPoll -gt 0) {
+        # Never ask the server to hold the request past the window.
+        $w = $Window - [int][Math]::Floor($clock.Elapsed.TotalSeconds)
+        if ($w -gt $LongPoll) { $w = $LongPoll }
+        if ($w -lt 1) { $w = 1 }
+        $script:WaitS = $w
+        $path = $PathQ + '&wait=' + $w
+        $timeout = $script:MaxTime + $w
+    }
+    $r = Invoke-StrideGet -Uri ($Api + $path) -TimeoutSec $timeout
     $script:LastCode = $r.Code
+    $script:LongPolled = $r.LongPolled
     $c = $r.Code
     if ($c -eq '000' -or $c -eq '429' -or $c -match '^5[0-9][0-9]$') { return 'transient' }
     if ($c -eq '401' -or $c -eq '403') { Exit-WithLine -Line "auth failed ($c)" -Code 3 }
@@ -216,10 +270,17 @@ $fails = 0
 while ($true) {
     if (Test-Path -LiteralPath $StopFile) { Exit-WithLine -Line 'stopped' -Code 0 }
     Update-Marker
+    $pollStart = $clock.Elapsed.TotalSeconds
     $outcome = Invoke-Poll
     if ($outcome -eq 'none') {
         $fails = 0
         $delay = $Interval
+        # The server held the request and found nothing: ask again at once. An
+        # answer faster than half the wait keeps the interval, so a server or a
+        # proxy that answers at once every time can never make this loop spin.
+        $held = $clock.Elapsed.TotalSeconds - $pollStart
+        # Only a poll that asked for a hold counts (see stride-wait.sh).
+        if ($script:WaitS -gt 0 -and $script:LongPolled -and $held -ge [Math]::Floor(($script:WaitS + 1) / 2)) { $delay = 0 }
     } else {
         $fails++
         $step = $fails - 1
@@ -229,7 +290,7 @@ while ($true) {
     }
     $left = $Window - [int][Math]::Floor($clock.Elapsed.TotalSeconds)
     if ($left -le 0) { Exit-WithLine -Line $TimeoutLine -Code 0 }
-    if ($Jitter -gt 0) { $delay += Get-Random -Minimum 0 -Maximum ($Jitter + 1) }
+    if ($Jitter -gt 0 -and $delay -gt 0) { $delay += Get-Random -Minimum 0 -Maximum ($Jitter + 1) }
     if ($delay -gt $left) { $delay = $left }
     while ($delay -gt 0) {
         if (Test-Path -LiteralPath $StopFile) { Exit-WithLine -Line 'stopped' -Code 0 }

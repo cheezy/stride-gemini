@@ -18,7 +18,7 @@ $WaitSh = Join-Path $ScriptDir 'stride-wait.sh'
 $PwshExe = (Get-Process -Id $PID).Path
 
 foreach ($name in 'STRIDE_WAIT_WINDOW_S', 'STRIDE_WAIT_INTERVAL_S', 'STRIDE_WAIT_JITTER_S',
-    'STRIDE_WAIT_MAX_TIME_S', 'STRIDE_WAIT_NO_JQ', 'CLAUDE_PROJECT_DIR', 'GEMINI_PROJECT_DIR') {
+    'STRIDE_WAIT_MAX_TIME_S', 'STRIDE_WAIT_LONG_POLL_S', 'STRIDE_WAIT_NO_JQ', 'CLAUDE_PROJECT_DIR', 'GEMINI_PROJECT_DIR') {
     Remove-Item -Path "Env:$name" -ErrorAction SilentlyContinue
 }
 
@@ -90,6 +90,21 @@ $ListenerJob = Start-Job -ArgumentList $Port, $Scen -ScriptBlock {
                 Start-Sleep -Seconds 3
                 $ctx.Response.Abort()
                 continue
+            }
+            # A leading `+` is a long-polling server: it sends
+            # `x-stride-wait: 1` and holds the request for the wait= it was
+            # asked for. A leading `!` sends the header but answers at once.
+            # A leading `~` holds for wait= but sends no header (a slow server
+            # or proxy that is not long-polling). A leading `*` holds and sends
+            # the header as a folded list, `x-stride-wait: 1, 1`.
+            if ($line.StartsWith('+') -or $line.StartsWith('!') -or $line.StartsWith('~') -or $line.StartsWith('*')) {
+                if ($line.StartsWith('*')) { $ctx.Response.AddHeader('x-stride-wait', '1, 1') }
+                elseif (-not $line.StartsWith('~')) { $ctx.Response.AddHeader('x-stride-wait', '1') }
+                if (-not $line.StartsWith('!')) {
+                    $wm = [regex]::Match($req.Url.Query, '[?&]wait=([0-9]+)')
+                    if ($wm.Success) { Start-Sleep -Seconds ([int]$wm.Groups[1].Value) }
+                }
+                $line = $line.Substring(1)
             }
             $sp = $line.IndexOf(' ')
             if ($sp -lt 0) { $code = [int]$line; $body = '' } else { $code = [int]$line.Substring(0, $sp); $body = $line.Substring($sp + 1) }
@@ -187,6 +202,9 @@ function Invoke-Wait {
         Calls   = (Get-Calls)
         Elapsed = $clock.Elapsed.TotalSeconds
         Err     = [string](Get-Content -Raw $errFile -ErrorAction SilentlyContinue)
+        # This run's own request log: Test-Case runs ps1 then sh, and the next
+        # run resets the shared log, so a read after Test-Case sees only sh.
+        Log     = [string](Get-Content -Raw (Join-Path $Scen 'log') -ErrorAction SilentlyContinue)
     }
 }
 
@@ -292,8 +310,10 @@ try {
         -Env @{ STRIDE_WAIT_WINDOW_S = '10' } -Responses '422 {}'
 
     $c = '5xx and connection errors back off and keep polling'
+    # Long poll off: `hang` relies on the 1 s request timeout firing before the
+    # listener gives up at 3 s, and a wait= would stretch that timeout.
     $r = Test-Case -Label $c -WaitArgs 'ready' -ExpectOut 'W7' -ExpectCode 0 -ExpectCalls 4 `
-        -Env @{ STRIDE_WAIT_WINDOW_S = '30'; STRIDE_WAIT_MAX_TIME_S = '1' } -Responses '503 {}', 'hang', '429 {}', '200 {"data":{"identifier":"W7"}}'
+        -Env @{ STRIDE_WAIT_WINDOW_S = '30'; STRIDE_WAIT_MAX_TIME_S = '1'; STRIDE_WAIT_LONG_POLL_S = '0' } -Responses '503 {}', 'hang', '429 {}', '200 {"data":{"identifier":"W7"}}'
     Assert-True "$c`: delays grow 1+2+4s" ($r['ps1'].Elapsed -ge 7)
     Assert-Eq "$c`: three backoff notices on stderr" 3 ([regex]::Matches($r['ps1'].Err, 'backing off')).Count
     Assert-True "$c`: stderr never names the URL" ($r['ps1'].Err -notmatch '127\.0\.0\.1')
@@ -335,6 +355,87 @@ try {
     Assert-True "$c`: ps1 default window is 90" ((Get-Content -Raw $WaitPs1) -match 'STRIDE_WAIT_WINDOW_S -Default 90\r?\n')
     Assert-True "$c`: bash default window is 90" ((Get-Content -Raw $WaitSh) -match 'knob "\$\{STRIDE_WAIT_WINDOW_S:-\}" 90;')
     Assert-True "$c`: ps1 reads GEMINI_PROJECT_DIR before CLAUDE_PROJECT_DIR" ((Get-Content -Raw $WaitPs1) -match '\$ProjectDir = \$env:GEMINI_PROJECT_DIR\r?\nif \(-not \$ProjectDir\) \{ \$ProjectDir = \$env:CLAUDE_PROJECT_DIR \}')
+
+    $c = 'with the header, the script polls again without sleeping'
+    $r = Test-Case -Label $c -WaitArgs 'ready' -ExpectOut 'W9' -ExpectCode 0 -ExpectCalls 3 `
+        -Env @{ STRIDE_WAIT_LONG_POLL_S = '2'; STRIDE_WAIT_INTERVAL_S = '30'; STRIDE_WAIT_WINDOW_S = '20' } `
+        -Responses '+404 {}', '+404 {}', '200 {"data":{"identifier":"W9"}}'
+    Assert-True "$c`: two held polls, no 30 s sleep" ($r['ps1'].Elapsed -lt 9)
+    if ($r.ContainsKey('sh')) { Assert-True "$c`: bash too" ($r['sh'].Elapsed -lt 9) }
+    foreach ($k in $r.Keys) {
+        Assert-True "$c`: asks the server to hold the request ($k)" ($r[$k].Log -match [regex]::Escape('/api/tasks/next?response_view=slim&wait=2'))
+    }
+
+    $c = 'without the header, the script sleeps the interval as before'
+    $r = Test-Case -Label $c -WaitArgs 'ready' -ExpectOut 'W9' -ExpectCode 0 -ExpectCalls 2 `
+        -Env @{ STRIDE_WAIT_INTERVAL_S = '3'; STRIDE_WAIT_WINDOW_S = '20' } `
+        -Responses '404 {}', '200 {"data":{"identifier":"W9"}}'
+    Assert-True "$c`: slept the 3 s interval" ($r['ps1'].Elapsed -ge 3)
+    $null = Test-Case -Label "$c (one interval-bound poll after the first)" -WaitArgs 'ready' -ExpectOut 'no task yet' `
+        -ExpectCode 0 -ExpectCalls 2 -Env @{ STRIDE_WAIT_INTERVAL_S = '30'; STRIDE_WAIT_WINDOW_S = '3' } -Responses '404 {}'
+    # A server or proxy that holds the request but sends no header is not
+    # long-polling: the interval is still slept even though the hold guard
+    # alone would skip it. This is the case that pins the header check.
+    $r = Test-Case -Label "$c (held with no header still sleeps the interval)" -WaitArgs 'ready' -ExpectOut 'W9' -ExpectCode 0 `
+        -ExpectCalls 2 -Env @{ STRIDE_WAIT_LONG_POLL_S = '2'; STRIDE_WAIT_INTERVAL_S = '4'; STRIDE_WAIT_WINDOW_S = '30' } `
+        -Responses '~404 {}', '200 {"data":{"identifier":"W9"}}'
+    Assert-True "$c (held with no header: held 2 s plus the 4 s interval)" ($r['ps1'].Elapsed -ge 6)
+    $null = Test-Case -Label "$c (held with no header polls no more than the interval allows)" -WaitArgs 'ready' `
+        -ExpectOut 'no task yet' -ExpectCode 0 -ExpectCalls 2 `
+        -Env @{ STRIDE_WAIT_LONG_POLL_S = '2'; STRIDE_WAIT_INTERVAL_S = '30'; STRIDE_WAIT_WINDOW_S = '5' } -Responses '~404 {}'
+
+    $c = 'a folded x-stride-wait: 1, 1 header counts as long-polling in both twins'
+    $r = Test-Case -Label $c -WaitArgs 'ready' -ExpectOut 'W9' -ExpectCode 0 -ExpectCalls 3 `
+        -Env @{ STRIDE_WAIT_LONG_POLL_S = '2'; STRIDE_WAIT_INTERVAL_S = '30'; STRIDE_WAIT_WINDOW_S = '20' } `
+        -Responses '*404 {}', '*404 {}', '200 {"data":{"identifier":"W9"}}'
+    Assert-True "$c`: no 30 s sleep" ($r['ps1'].Elapsed -lt 9)
+    if ($r.ContainsKey('sh')) { Assert-True "$c`: bash too" ($r['sh'].Elapsed -lt 9) }
+
+    $c = 'a header with an instant answer never makes the loop spin'
+    $null = Test-Case -Label $c -WaitArgs 'ready' -ExpectOut 'no task yet' -ExpectCode 0 -ExpectCalls 2 `
+        -Env @{ STRIDE_WAIT_LONG_POLL_S = '4'; STRIDE_WAIT_INTERVAL_S = '30'; STRIDE_WAIT_WINDOW_S = '3' } -Responses '!404 {}'
+    $r = Test-Case -Label "$c (429 with the header still backs off)" -WaitArgs 'ready' -ExpectOut 'W7' -ExpectCode 0 -ExpectCalls 2 `
+        -Env @{ STRIDE_WAIT_INTERVAL_S = '2'; STRIDE_WAIT_WINDOW_S = '20' } -Responses '!429 {}', '200 {"data":{"identifier":"W7"}}'
+    Assert-Eq "$c (429 with the header logs the backoff)" 1 ([regex]::Matches($r['ps1'].Err, 'backing off')).Count
+    $r = Test-Case -Label "$c (5xx with the header still backs off)" -WaitArgs 'ready' -ExpectOut 'W7' -ExpectCode 0 -ExpectCalls 2 `
+        -Env @{ STRIDE_WAIT_INTERVAL_S = '2'; STRIDE_WAIT_WINDOW_S = '20' } -Responses '!503 {}', '200 {"data":{"identifier":"W7"}}'
+    Assert-Eq "$c (5xx with the header logs the backoff)" 1 ([regex]::Matches($r['ps1'].Err, 'backing off')).Count
+    Assert-True "$c (5xx with the header waits the backoff)" ($r['ps1'].Elapsed -ge 2)
+    # With no hold requested (a zero knob, or review mode) the header alone never
+    # skips the interval: the server sends it on every /next answer.
+    $null = Test-Case -Label "$c (a zero knob with the header keeps the interval)" -WaitArgs 'ready' -ExpectOut 'no task yet' `
+        -ExpectCode 0 -ExpectCalls 2 -Env @{ STRIDE_WAIT_LONG_POLL_S = '0'; STRIDE_WAIT_INTERVAL_S = '30'; STRIDE_WAIT_WINDOW_S = '3' } `
+        -Responses '!404 {}'
+    $null = Test-Case -Label "$c (review mode with the header keeps the interval)" -WaitArgs 'review', 'W5', '2026-12-03T00:02:55' `
+        -ExpectOut 'no decision yet' -ExpectCode 0 -ExpectCalls 2 -Env @{ STRIDE_WAIT_INTERVAL_S = '30'; STRIDE_WAIT_WINDOW_S = '3' } `
+        -Responses '!200 {"data":{"identifier":"W5"}}'
+
+    $c = 'review mode and a zero knob never long-poll'
+    $r = Test-Case -Label $c -WaitArgs 'review', 'W5', '2026-12-03T00:02:55' -ExpectOut 'approved' -ExpectCode 0 `
+        -Responses '200 {"data":{"review_status":"approved","reviewed_at":"2026-12-04T00:00:00Z"}}'
+    foreach ($k in $r.Keys) {
+        Assert-True "$c`: review sends no wait= ($k)" ($r[$k].Log -match '/api/tasks/W5' -and $r[$k].Log -notmatch 'wait=')
+    }
+    $r = Test-Case -Label "$c (STRIDE_WAIT_LONG_POLL_S=0)" -WaitArgs 'ready' -ExpectOut 'W1' -ExpectCode 0 `
+        -Env @{ STRIDE_WAIT_LONG_POLL_S = '0' } -Responses '200 {"data":{"identifier":"W1"}}'
+    foreach ($k in $r.Keys) {
+        Assert-True "$c`: a zero knob sends no wait= ($k)" ($r[$k].Log -match '/api/tasks/next' -and $r[$k].Log -notmatch 'wait=')
+    }
+    $null = Test-Case -Label "$c (a wait above the server's 50 is a usage error)" -WaitArgs 'ready' -ExpectOut $Usage `
+        -ExpectCode 2 -ExpectCalls 0 -Env @{ STRIDE_WAIT_LONG_POLL_S = '51' } -Responses '200 {}'
+    $r = Test-Case -Label "$c (a window shorter than 50 s clamps the wait)" -WaitArgs 'ready' -ExpectOut 'W1' -ExpectCode 0 `
+        -Responses '200 {"data":{"identifier":"W1"}}'
+    foreach ($k in $r.Keys) {
+        Assert-True "$c (the 3 s window asks for wait=3, $k)" ($r[$k].Log -match [regex]::Escape('&wait=3'))
+    }
+
+    # The request timeout must outlast the wait: a server holding the request
+    # for 3 s answers a script whose own timeout is 1 s, and it still gets
+    # the task rather than a transport error.
+    $c = "the request timeout is longer than the wait so the request is not cut off"
+    $null = Test-Case -Label $c -WaitArgs 'ready' -ExpectOut 'W3' -ExpectCode 0 -ExpectCalls 1 `
+        -Env @{ STRIDE_WAIT_LONG_POLL_S = '3'; STRIDE_WAIT_MAX_TIME_S = '1'; STRIDE_WAIT_WINDOW_S = '20' } `
+        -Responses '+200 {"data":{"identifier":"W3"}}'
 
     $c = 'the token travels in a header, never on a command line'
     $r = Test-Case -Label $c -WaitArgs 'ready' -ExpectOut 'W1' -ExpectCode 0 -Responses '200 {"data":{"identifier":"W1"}}'

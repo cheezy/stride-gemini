@@ -22,7 +22,7 @@ fi
 
 # Hermetic: nothing inherited may steer the script under test.
 unset STRIDE_WAIT_WINDOW_S STRIDE_WAIT_INTERVAL_S STRIDE_WAIT_JITTER_S \
-  STRIDE_WAIT_MAX_TIME_S STRIDE_WAIT_NO_JQ CLAUDE_PROJECT_DIR GEMINI_PROJECT_DIR
+  STRIDE_WAIT_MAX_TIME_S STRIDE_WAIT_LONG_POLL_S STRIDE_WAIT_NO_JQ CLAUDE_PROJECT_DIR GEMINI_PROJECT_DIR
 
 PASS=0
 FAIL=0
@@ -67,14 +67,42 @@ new_project() {
 #!/usr/bin/env bash
 d="$(cd "$(dirname "$0")" && pwd)"
 if [ "${1:-}" = "--version" ]; then echo "curl 8.7.1 (stub)"; exit 0; fi
-out=""; prev=""
-for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
+out=""; hdr=""; prev=""; url=""
+for a in "$@"; do
+  [ "$prev" = "-o" ] && out="$a"
+  [ "$prev" = "-D" ] && hdr="$a"
+  prev="$a"; url="$a"
+done
 printf '%s\n' "$*" >> "$d/args"
 cat >> "$d/stdin"
 n=$(cat "$d/n" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$d/n"
 line=$(sed -n "${n}p" "$d/responses")
 [ -n "$line" ] || line=$(tail -n 1 "$d/responses")
 case "$line" in rc=*) exit "${line#rc=}" ;; esac
+# A leading `+` is a long-polling server: it sends `x-stride-wait: 1` and holds
+# the request for the wait= it was asked for. A leading `!` sends the header
+# but answers at once (a server or proxy that never holds the request). A
+# leading `~` holds the request for wait= but sends no header (a slow server or
+# proxy that is not long-polling). A leading `*` holds and sends the header as a
+# folded list, `x-stride-wait: 1, 1`.
+lp=""; hv="x-stride-wait: 1"
+case "$line" in
+  +*) lp=hold; line="${line#+}" ;;
+  '!'*) lp=instant; line="${line#!}" ;;
+  '~'*) lp=hold; hv=""; line="${line#\~}" ;;
+  '*'*) lp=hold; hv="x-stride-wait: 1, 1"; line="${line#\*}" ;;
+esac
+if [ -n "$lp" ]; then
+  if [ -n "$hdr" ] && [ -n "$hv" ]; then
+    printf 'HTTP/1.1 200 OK\r\n%s\r\n\r\n' "$hv" > "$hdr"
+  elif [ -n "$hdr" ]; then
+    printf 'HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n' > "$hdr"
+  fi
+  w=$(printf '%s' "$url" | sed -n 's/.*[?&]wait=\([0-9]*\).*/\1/p')
+  [ "$lp" = hold ] && [ -n "$w" ] && sleep "$w"
+elif [ -n "$hdr" ]; then
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n' > "$hdr"
+fi
 code="${line%% *}"
 body=""
 [ "$code" = "$line" ] || body="${line#* }"
@@ -94,6 +122,7 @@ run_wait() {
   OUT=$(PATH="$STUB:$PATH" GEMINI_PROJECT_DIR="$PROJ" \
     STRIDE_WAIT_INTERVAL_S="${T_INTERVAL:-1}" STRIDE_WAIT_JITTER_S=0 \
     STRIDE_WAIT_WINDOW_S="${T_WINDOW:-3}" STRIDE_WAIT_NO_JQ="${T_NO_JQ:-}" \
+    STRIDE_WAIT_LONG_POLL_S="${T_LONG_POLL:-}" \
     bash "$WAIT" "$@" 2>"$STUB/stderr")
   RC=$?
   ELAPSED=$((SECONDS - _start))
@@ -280,6 +309,127 @@ test_marker_refresh() {
   assert_eq "$label: marker without started_at left alone" '{"session_id":"x"}' "$(cat "$PROJ/.stride/.orchestrator_active")"
 }
 
+# --- long poll ---------------------------------------------------------------
+# first_max_time / first_wait — the value of `--max-time N` or `wait=N` in the
+# first logged curl call.
+first_max_time() { head -n 1 "$STUB/args" | sed -n 's/.*--max-time \([0-9]*\).*/\1/p'; }
+first_wait() { head -n 1 "$STUB/args" | sed -n 's/.*[?&]wait=\([0-9]*\).*/\1/p'; }
+
+test_long_poll() {
+  local label="with the header, the script polls again without sleeping"
+  new_project
+  respond '+404 {}' '+404 {}' '200 {"data":{"identifier":"W9"}}'
+  T_LONG_POLL=2 T_INTERVAL=30 T_WINDOW=20 run_wait ready
+  assert_eq "$label: stdout" "W9" "$OUT"
+  assert_eq "$label: calls" 3 "$CALLS"
+  assert_true "$label: two held polls, no 30 s sleep" [ "$ELAPSED" -le 7 ]
+  assert_eq "$label: asks the server to hold the request" 2 "$(first_wait)"
+
+  new_project; respond '+404 {}'
+  T_LONG_POLL=2 T_INTERVAL=30 T_WINDOW=7 run_wait ready
+  assert_eq "$label: window still ends with nothing" "no task yet" "$OUT"
+  assert_true "$label: keeps polling through the window" [ "$CALLS" -ge 3 ]
+  assert_true "$label: wait is clamped to the window" [ "$ELAPSED" -le 9 ]
+  assert_true "$label: no wait= ever asks past the window" \
+    sh -c "! sed -n 's/.*[?&]wait=\([0-9]*\).*/\1/p' '$STUB/args' | grep -qvE '^[1-2]\$'"
+
+  label="without the header, the script sleeps the interval as before"
+  new_project
+  respond '404 {}' '200 {"data":{"identifier":"W9"}}'
+  T_INTERVAL=3 T_WINDOW=20 run_wait ready
+  assert_eq "$label: stdout" "W9" "$OUT"
+  assert_eq "$label: calls" 2 "$CALLS"
+  assert_true "$label: slept the 3 s interval" [ "$ELAPSED" -ge 3 ]
+  assert_true "$label: still sends wait= (an old server ignores it)" grep -q 'next?response_view=slim&wait=' "$STUB/args"
+
+  new_project; respond '404 {}'
+  T_INTERVAL=30 T_WINDOW=3 run_wait ready
+  assert_eq "$label: one interval-bound poll after the first" 2 "$CALLS"
+
+  # A server or proxy that holds the request but sends no header is not
+  # long-polling: the interval is still slept even though the hold guard alone
+  # would skip it. This is the case that pins the header check.
+  new_project
+  respond '~404 {}' '200 {"data":{"identifier":"W9"}}'
+  T_LONG_POLL=2 T_INTERVAL=4 T_WINDOW=30 run_wait ready
+  assert_eq "$label: held with no header still finds the task" "W9" "$OUT"
+  assert_true "$label: held with no header still sleeps the interval" [ "$ELAPSED" -ge 6 ]
+  new_project; respond '~404 {}'
+  T_LONG_POLL=2 T_INTERVAL=30 T_WINDOW=5 run_wait ready
+  assert_eq "$label: held with no header polls no more than the interval allows" 2 "$CALLS"
+
+  label="a folded x-stride-wait: 1, 1 header counts as long-polling, as in the PowerShell twin"
+  new_project
+  respond '*404 {}' '*404 {}' '200 {"data":{"identifier":"W9"}}'
+  T_LONG_POLL=2 T_INTERVAL=30 T_WINDOW=20 run_wait ready
+  assert_eq "$label: stdout" "W9" "$OUT"
+  assert_eq "$label: calls" 3 "$CALLS"
+  assert_true "$label: no 30 s sleep" [ "$ELAPSED" -le 7 ]
+
+  label="a header with an instant answer never makes the loop spin"
+  new_project
+  respond '!404 {}' '200 {"data":{"identifier":"W9"}}'
+  T_LONG_POLL=4 T_INTERVAL=3 T_WINDOW=20 run_wait ready
+  assert_eq "$label: stdout" "W9" "$OUT"
+  assert_true "$label: slept the interval" [ "$ELAPSED" -ge 3 ]
+
+  new_project; respond '!404 {}'
+  T_LONG_POLL=4 T_INTERVAL=30 T_WINDOW=3 run_wait ready
+  assert_eq "$label: no more calls than without the header" 2 "$CALLS"
+
+  new_project
+  respond '!429 {}' '200 {"data":{"identifier":"W7"}}'
+  T_INTERVAL=2 T_WINDOW=20 run_wait ready
+  assert_eq "$label: 429 with the header" "W7" "$OUT"
+  assert_true "$label: 429 with the header still backs off" [ "$ELAPSED" -ge 2 ]
+  assert_eq "$label: 429 with the header logs the backoff" 1 "$(grep -c 'backing off' "$STUB/stderr")"
+
+  new_project
+  respond '!503 {}' '200 {"data":{"identifier":"W7"}}'
+  T_INTERVAL=2 T_WINDOW=20 run_wait ready
+  assert_eq "$label: 5xx with the header" "W7" "$OUT"
+  assert_true "$label: 5xx with the header still backs off" [ "$ELAPSED" -ge 2 ]
+  assert_eq "$label: 5xx with the header logs the backoff" 1 "$(grep -c 'backing off' "$STUB/stderr")"
+
+  # With no hold requested (a zero knob, or review mode) the header alone never
+  # skips the interval: the server sends it on every /next answer.
+  new_project; respond '!404 {}'
+  T_LONG_POLL=0 T_INTERVAL=30 T_WINDOW=3 run_wait ready
+  assert_eq "$label: a zero knob with the header keeps the interval" "no task yet|2" "$OUT|$CALLS"
+  new_project; respond '!200 {"data":{"identifier":"W5"}}'
+  T_INTERVAL=30 T_WINDOW=3 run_wait review W5 2026-12-03T00:02:55
+  assert_eq "$label: review mode with the header keeps the interval" "no decision yet|2" "$OUT|$CALLS"
+
+  label="curl's timeout is longer than the wait so the request is not cut off"
+  new_project; respond '200 {"data":{"identifier":"W1"}}'
+  T_WINDOW=600 run_wait ready
+  assert_eq "$label: default wait" 50 "$(first_wait)"
+  assert_eq "$label: --max-time is the wait plus the request timeout" 65 "$(first_max_time)"
+  new_project; respond '200 {"data":{"identifier":"W1"}}'
+  OUT=$(PATH="$STUB:$PATH" GEMINI_PROJECT_DIR="$PROJ" STRIDE_WAIT_MAX_TIME_S=5 \
+    STRIDE_WAIT_LONG_POLL_S=20 bash "$WAIT" ready 2>/dev/null)
+  assert_eq "$label: both knobs add up" "20|25" "$(first_wait)|$(first_max_time)"
+  assert_true "$label: headers go to a file, never argv" grep -q -- ' -D ' "$STUB/args"
+  new_project; respond '200 {"data":{"identifier":"W1"}}'
+  T_WINDOW=3 run_wait ready
+  assert_eq "$label: a window shorter than 50 s clamps the wait" "3|18" "$(first_wait)|$(first_max_time)"
+
+  label="review mode and a zero knob never long-poll"
+  new_project
+  respond '200 {"data":{"review_status":"approved","reviewed_at":"2026-12-04T00:00:00Z"}}'
+  run_wait review W5 2026-12-03T00:02:55
+  assert_true "$label: review sends no wait=" sh -c "! grep -q 'wait=' '$STUB/args'"
+  assert_eq "$label: review keeps the plain timeout" 15 "$(first_max_time)"
+  new_project; respond '200 {"data":{"identifier":"W1"}}'
+  T_LONG_POLL=0 run_wait ready
+  assert_true "$label: STRIDE_WAIT_LONG_POLL_S=0 sends no wait=" sh -c "! grep -q 'wait=' '$STUB/args'"
+  assert_eq "$label: STRIDE_WAIT_LONG_POLL_S=0 keeps the plain timeout" 15 "$(first_max_time)"
+  new_project
+  T_LONG_POLL=51 run_wait ready
+  assert_eq "$label: a wait above the server's 50 is a usage error" \
+    "usage: stride-wait.sh ready | review <task-id> <completed-at>|2" "$OUT|$RC"
+}
+
 # --- security ----------------------------------------------------------------
 test_token_handling() {
   local label="the token travels on stdin, never argv"
@@ -392,6 +542,7 @@ test_stop_file
 test_auth_failure
 test_backoff
 test_marker_refresh
+test_long_poll
 test_token_handling
 test_config_and_usage
 test_end_to_end_sequence
