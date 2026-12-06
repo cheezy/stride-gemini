@@ -21,7 +21,7 @@ Why accepted rather than backfilled:
 
 The audit also found **zero** GitHub releases without a matching tag, so the record is incomplete in only this one direction.
 
-## [Unreleased]
+## [1.57.0] - 2026-12-06
 
 ### Changed
 
