@@ -814,6 +814,11 @@ $putListenerJob = Start-Job -ArgumentList $putPort, $putFixture -ScriptBlock {
     }
 }
 
+# (W2993) The hook deletes the snapshot after a 2xx, so the round-trip
+# expectation is taken from the seeded bytes before the hook runs.
+$putExpectedData = [System.Convert]::ToBase64String(
+    [System.IO.File]::ReadAllBytes((Join-Path $putSuccessProj '.stride-changed-files.json')))
+
 try {
     $null = Wait-ForListener -Port $putPort
     $putCompleteCmd = "curl -X PATCH http://localhost:$putPort/api/tasks/99/complete -H `"Authorization: Bearer test_token_xyz`""
@@ -858,8 +863,7 @@ try {
 
             # D61: round-trip — encoding the snapshot bytes the same way the hook
             # does reproduces the envelope's data field.
-            $expectedData = [System.Convert]::ToBase64String(
-                [System.IO.File]::ReadAllBytes((Join-Path $putSuccessProj '.stride-changed-files.json')))
+            $expectedData = $putExpectedData
             if ($parsedBody.changed_files.data -eq $expectedData) {
                 Write-Host "  PASS: 8a: encoded data round-trips to the snapshot file content" -ForegroundColor Green
                 $script:PASS++
@@ -4483,6 +4487,230 @@ if (Test-Path -LiteralPath $g24Cmd) {
     Assert-NotContains "53h: the command runs no shell injection" '!{' $g24CmdText
 } else {
     Assert-Eq "53h: commands/stride/work-continuously.toml exists" 'True' 'False'
+}
+
+# ============================================================
+# Test Group 25: W2993 -- no diff for a no-review task; snapshot cleanup
+# ============================================================
+# Mirrors test-stride-hook.sh Group 54 (the port of the stride plugin's bash
+# Group 83 / ps1 Group 51), except its HTTP-500 row. A task that needs no
+# review (TASK_NEEDS_REVIEW false in the env cache) sends no diff: no PUT, no
+# snapshot left on disk, no upload-state record, in after_doing or in the
+# before_review self-heal. An ABSENT flag still uploads (older server). After
+# a 2xx PUT the snapshot file is deleted; after a failure it is kept for the
+# retry. Unreachable-URL cases use 127.0.0.1:1, so an attempted PUT warns on
+# stderr. This hook has no capture step, so after a 2xx the post-loop refresh
+# finds no snapshot and makes no second PUT.
+Write-Host ""
+Write-Host "=== Test Group 25: W2993 needs_review gate and snapshot cleanup ==="
+
+# Listener that serves $Count requests, appending one compressed JSON record
+# per request to $Fixture (JSON-lines).
+function Start-G25PutListener {
+    param([int]$Port, [string]$Fixture, [int]$Count = 1)
+    Start-Job -ArgumentList $Port, $Fixture, $Count -ScriptBlock {
+        param($Port, $Fixture, $Count)
+        $l = [System.Net.HttpListener]::new()
+        $l.Prefixes.Add("http://localhost:$Port/")
+        try {
+            $l.Start()
+            for ($i = 0; $i -lt $Count; $i++) {
+                $ctx = $l.GetContext()
+                $req = $ctx.Request
+                $reader = [System.IO.StreamReader]::new($req.InputStream)
+                $body = $reader.ReadToEnd()
+                @{ Method = $req.HttpMethod; Path = $req.Url.AbsolutePath; Auth = $req.Headers['Authorization']; Body = $body } |
+                    ConvertTo-Json -Compress | Add-Content -Path $Fixture -Encoding UTF8
+                $ctx.Response.StatusCode = 200
+                $ctx.Response.OutputStream.Close()
+            }
+        } catch {
+            # Listener tear-down errors are ignored.
+        } finally {
+            if ($l.IsListening) { $l.Stop() }
+        }
+    }
+}
+
+function New-G25Project {
+    param([string]$Name, [string]$Flag, [string]$CacheTaskId = '99')
+    $dir = Join-Path $TmpDir $Name
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    Set-Content -Path (Join-Path $dir '.stride.md') -Value @'
+## after_doing
+```bash
+echo "ran"
+```
+
+## before_review
+```bash
+echo "br_ran"
+```
+'@ -Encoding UTF8
+    Set-Content -Path (Join-Path $dir '.stride-changed-files.json') `
+        -Value '[{"path":"foo.txt","diff":"unified patch body"}]' -Encoding UTF8
+    $cache = "TASK_ID=$CacheTaskId`nTASK_BASE_REF=abc"
+    if ($Flag -ne 'ABSENT') { $cache += "`nTASK_NEEDS_REVIEW=$Flag" }
+    Set-Content -Path (Join-Path $dir '.stride-env-cache') -Value $cache -Encoding UTF8
+    return $dir
+}
+
+function Assert-G25Absent {
+    param([string]$Name, [string]$Path)
+    if (Test-Path -LiteralPath $Path) {
+        Write-Host "  FAIL: $Name" -ForegroundColor Red; $script:FAIL++
+    } else {
+        Write-Host "  PASS: $Name" -ForegroundColor Green; $script:PASS++
+    }
+}
+
+function Assert-G25Present {
+    param([string]$Name, [string]$Path)
+    if (Test-Path -LiteralPath $Path) {
+        Write-Host "  PASS: $Name" -ForegroundColor Green; $script:PASS++
+    } else {
+        Write-Host "  FAIL: $Name" -ForegroundColor Red; $script:FAIL++
+    }
+}
+
+$g25Unreachable = @{ tool_input = @{ command = 'curl -X PATCH http://127.0.0.1:1/api/tasks/99/complete -H "Authorization: Bearer tok"' } } | ConvertTo-Json -Compress
+
+# 25a: false in any spelling -> no PUT attempted, no snapshot (the seeded one
+# is removed too), no upload-state record.
+foreach ($g25v in @('false', 'False', '0')) {
+    $g25p = New-G25Project -Name "g25-skip-$g25v" -Flag $g25v
+    $r = Invoke-HookScript -InputJson $g25Unreachable -Phase 'pre' -ProjectDir $g25p
+    Assert-Exit "25a: after_doing with TASK_NEEDS_REVIEW=$g25v exits 0" 0 $r.ExitCode
+    Assert-NotContains "25a: no PUT attempted when TASK_NEEDS_REVIEW=$g25v" "changed_files upload failed" $r.Stderr
+    Assert-G25Absent "25a: no snapshot file when TASK_NEEDS_REVIEW=$g25v" (Join-Path $g25p '.stride-changed-files.json')
+    Assert-G25Absent "25a: no upload-state record when TASK_NEEDS_REVIEW=$g25v" (Join-Path $g25p '.stride-diff-upload-state')
+}
+
+# 25b: true and absent both PUT the unchanged envelope and the snapshot is
+# gone after the 2xx.
+$g25Port = 18995
+foreach ($g25v in @('true', 'ABSENT')) {
+    $g25p = New-G25Project -Name "g25-upload-$g25v" -Flag $g25v
+    $g25Expected = [System.Convert]::ToBase64String(
+        [System.IO.File]::ReadAllBytes((Join-Path $g25p '.stride-changed-files.json')))
+    $g25Fix = Join-Path $TmpDir "g25-fixture-$g25v.jsonl"
+    if (Test-Path $g25Fix) { Remove-Item -Force $g25Fix }
+    $g25Job = Start-G25PutListener -Port $g25Port -Fixture $g25Fix -Count 1
+    try {
+        $null = Wait-ForListener -Port $g25Port
+        $g25Json = @{ tool_input = @{ command = "curl -X PATCH http://localhost:$g25Port/api/tasks/99/complete -H `"Authorization: Bearer tok`"" } } | ConvertTo-Json -Compress
+        $r = Invoke-HookScript -InputJson $g25Json -Phase 'pre' -ProjectDir $g25p
+        Assert-Exit "25b: after_doing with TASK_NEEDS_REVIEW=$g25v exits 0" 0 $r.ExitCode
+        Wait-Job $g25Job -Timeout 8 | Out-Null
+        Remove-Job $g25Job -Force -ErrorAction SilentlyContinue
+        $g25Count = 0
+        if (Test-Path $g25Fix) { $g25Count = @(Get-Content $g25Fix).Count }
+        Assert-Eq "25b: TASK_NEEDS_REVIEW=$g25v still PUTs the diff" "1" "$g25Count"
+        if ($g25Count -gt 0) {
+            $g25Rec = @(Get-Content $g25Fix)[-1] | ConvertFrom-Json
+            $g25Body = $g25Rec.Body | ConvertFrom-Json
+            Assert-Contains "25b: TASK_NEEDS_REVIEW=$g25v PUT targets task 99" "/api/tasks/99/changed_files" $g25Rec.Path
+            Assert-Eq "25b: TASK_NEEDS_REVIEW=$g25v payload keeps the base64 envelope" "base64" $g25Body.changed_files.encoding
+            Assert-Eq "25b: TASK_NEEDS_REVIEW=$g25v payload data is the snapshot unchanged" $g25Expected $g25Body.changed_files.data
+        }
+        Assert-G25Absent "25b: TASK_NEEDS_REVIEW=$g25v snapshot deleted after the 2xx" (Join-Path $g25p '.stride-changed-files.json')
+        $g25State = Get-Content -Raw -Path (Join-Path $g25p '.stride-diff-upload-state') -ErrorAction SilentlyContinue
+        Assert-Contains "25b: TASK_NEEDS_REVIEW=$g25v 2xx still recorded" "http_code=200" $g25State
+    } finally {
+        if ($g25Job -and $g25Job.State -eq 'Running') {
+            Stop-Job $g25Job -ErrorAction SilentlyContinue
+            Remove-Job $g25Job -Force -ErrorAction SilentlyContinue
+        }
+    }
+    $g25Port++
+}
+
+# 25c: a failed PUT (transport failure) keeps the snapshot for the retry.
+$g25p = New-G25Project -Name 'g25-fail' -Flag 'ABSENT'
+$r = Invoke-HookScript -InputJson $g25Unreachable -Phase 'pre' -ProjectDir $g25p
+Assert-Contains "25c: absent flag attempts the PUT (warning emitted)" "changed_files upload failed" $r.Stderr
+Assert-G25Present "25c: snapshot kept after a failed PUT" (Join-Path $g25p '.stride-changed-files.json')
+
+# 25d: the before_review self-heal attempts nothing for a no-review task,
+# even with no state file on record. The seeded snapshot is left in place on
+# purpose: the ps1 self-heal re-PUTs an existing file, so without the gate
+# this case would attempt the PUT and warn.
+$g25p = New-G25Project -Name 'g25-heal-skip' -Flag 'false'
+$r = Invoke-HookScript -InputJson $g25Unreachable -Phase 'post' -ProjectDir $g25p
+Assert-Exit "25d: before_review self-heal with TASK_NEEDS_REVIEW=false exits 0" 0 $r.ExitCode
+Assert-NotContains "25d: the self-heal attempts no PUT for a no-review task" "changed_files upload failed" $r.Stderr
+Assert-G25Absent "25d: the self-heal writes no upload-state record" (Join-Path $g25p '.stride-diff-upload-state')
+
+# 25e: the self-heal for an absent flag still retries, then deletes the
+# snapshot after its 2xx.
+$g25p = New-G25Project -Name 'g25-heal-upload' -Flag 'ABSENT'
+$g25Fix = Join-Path $TmpDir 'g25-fixture-heal.jsonl'
+if (Test-Path $g25Fix) { Remove-Item -Force $g25Fix }
+$g25Job = Start-G25PutListener -Port $g25Port -Fixture $g25Fix -Count 1
+try {
+    $null = Wait-ForListener -Port $g25Port
+    $g25Json = @{ tool_input = @{ command = "curl -X PATCH http://localhost:$g25Port/api/tasks/99/complete -H `"Authorization: Bearer tok`"" } } | ConvertTo-Json -Compress
+    $r = Invoke-HookScript -InputJson $g25Json -Phase 'post' -ProjectDir $g25p
+    Wait-Job $g25Job -Timeout 8 | Out-Null
+    Remove-Job $g25Job -Force -ErrorAction SilentlyContinue
+    $g25Count = 0
+    if (Test-Path $g25Fix) { $g25Count = @(Get-Content $g25Fix).Count }
+    Assert-Eq "25e: absent flag: the self-heal makes its one retry PUT" "1" "$g25Count"
+    Assert-G25Absent "25e: absent flag: the self-heal deletes the snapshot after its 2xx" (Join-Path $g25p '.stride-changed-files.json')
+} finally {
+    if ($g25Job -and $g25Job.State -eq 'Running') {
+        Stop-Job $g25Job -ErrorAction SilentlyContinue
+        Remove-Job $g25Job -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# 25f: a false flag cached for ANOTHER task (TASK_ID 41) does not suppress the
+# upload for task 99 - in after_doing or in the self-heal. The unreachable URL
+# makes an attempted PUT visible as the failure warning.
+$g25p = New-G25Project -Name 'g25-other-pre' -Flag 'false' -CacheTaskId '41'
+$r = Invoke-HookScript -InputJson $g25Unreachable -Phase 'pre' -ProjectDir $g25p
+Assert-Contains "25f: a no-review flag cached for another task still attempts task 99's PUT" "changed_files upload failed" $r.Stderr
+$g25p = New-G25Project -Name 'g25-other-post' -Flag 'false' -CacheTaskId '41'
+$r = Invoke-HookScript -InputJson $g25Unreachable -Phase 'post' -ProjectDir $g25p
+Assert-Contains "25f: and the self-heal still retries task 99's upload" "changed_files upload failed" $r.Stderr
+
+# 25g: the gate's own truth table. The function is lifted out of the hook by
+# its AST and defined here, so no hook code runs.
+$g25Ast = [System.Management.Automation.Language.Parser]::ParseFile($HookScript, [ref]$null, [ref]$null)
+$g25Fn = $g25Ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-TaskSkipsDiffUpload' }, $true)
+if ($g25Fn) {
+    . ([scriptblock]::Create($g25Fn.Extent.Text))
+    function Get-G25Gate {
+        param([string]$Flag, [string]$CacheTask = '99', [string]$Target = '99')
+        $savedFlag = [System.Environment]::GetEnvironmentVariable('TASK_NEEDS_REVIEW', 'Process')
+        $savedTask = [System.Environment]::GetEnvironmentVariable('TASK_ID', 'Process')
+        try {
+            if ($Flag -eq 'UNSET') { $Flag = $null }
+            [System.Environment]::SetEnvironmentVariable('TASK_NEEDS_REVIEW', $Flag, 'Process')
+            [System.Environment]::SetEnvironmentVariable('TASK_ID', $CacheTask, 'Process')
+            if (Test-TaskSkipsDiffUpload -TaskId $Target) { return 'skip' } else { return 'upload' }
+        } finally {
+            [System.Environment]::SetEnvironmentVariable('TASK_NEEDS_REVIEW', $savedFlag, 'Process')
+            [System.Environment]::SetEnvironmentVariable('TASK_ID', $savedTask, 'Process')
+        }
+    }
+    Assert-Eq "25g: false skips" 'skip' (Get-G25Gate 'false')
+    Assert-Eq "25g: FALSE skips" 'skip' (Get-G25Gate 'FALSE')
+    Assert-Eq "25g: 0 skips" 'skip' (Get-G25Gate '0')
+    Assert-Eq "25g: a quoted 'false' skips" 'skip' (Get-G25Gate "'false'")
+    Assert-Eq "25g: true uploads" 'upload' (Get-G25Gate 'true')
+    Assert-Eq "25g: 1 uploads" 'upload' (Get-G25Gate '1')
+    Assert-Eq "25g: empty uploads" 'upload' (Get-G25Gate '')
+    Assert-Eq "25g: unset uploads" 'upload' (Get-G25Gate 'UNSET')
+    Assert-Eq "25g: garbage uploads" 'upload' (Get-G25Gate 'nope')
+    Assert-Eq "25g: blanks and quotes at both ends are stripped" 'skip' (Get-G25Gate " 'False' ")
+    Assert-Eq "25g: a blank inside the value is not stripped" 'upload' (Get-G25Gate 'fa lse')
+    Assert-Eq "25g: a quote inside the value is not stripped" 'upload' (Get-G25Gate "f'alse")
+    Assert-Eq "25g: a flag cached for another task uploads" 'upload' (Get-G25Gate 'false' '41' '99')
+    Assert-Eq "25g: no cached TASK_ID uploads" 'upload' (Get-G25Gate 'false' '' '99')
+    Assert-Eq "25g: no target task uploads" 'upload' (Get-G25Gate 'false' '99' '')
+} else {
+    Write-Host "  FAIL: 25g: Test-TaskSkipsDiffUpload not found in the hook" -ForegroundColor Red; $script:FAIL++
 }
 
 # ============================================================

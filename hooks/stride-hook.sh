@@ -330,8 +330,11 @@ upload_changed_files_snapshot() {
 
   # Surface a failed upload instead of dropping it silently. The diff is
   # non-fatal to completion, so we warn rather than abort.
+  # (W2993) A 2xx means the server holds the diff, so the local copy in the
+  # working tree has done its job and is removed. Any other outcome ('000', a
+  # non-2xx) keeps it for the before_review retry.
   case "$_http_code" in
-    2*) : ;;
+    2*) rm -f "$PROJECT_DIR/.stride-changed-files.json" 2>/dev/null || true ;;
     *)
       printf 'stride-hook: changed_files upload failed (HTTP %s) for task %s\n' \
         "$_http_code" "$_task_id" >&2
@@ -356,6 +359,35 @@ record_diff_upload_state() {
       printf 'base=%s\n' "$3"
     fi
   } > "$PROJECT_DIR/.stride-diff-upload-state" 2>/dev/null || true
+}
+
+# (W2993) Should this completion send no diff at all? True only when the
+# server said the task needs no review: TASK_NEEDS_REVIEW is "false" (or "0",
+# in any case) in the env cache the claim response wrote, or in the server's
+# hook env for this phase, which overrides the cache. An ABSENT or empty flag
+# is NOT false: an older server never sends it, and treating that as "skip"
+# would guess, so it uploads and the server's own discard rule decides. The
+# flag is read only from that environment, never from task text. Bash 3.2:
+# a case list, no ${v,,}.
+#
+# $1 is the task being completed (the /complete URL's id). The cache holds ONE
+# last-write-wins TASK_NEEDS_REVIEW, written beside TASK_ID by the same claim,
+# so after a nested claim or a stale one (D127) the flag may be another
+# task's. The skip is honoured only when the cache's TASK_ID is that task;
+# otherwise this returns "upload", the safe default.
+task_skips_diff_upload() {
+  local _target="${1:-}" _v="${TASK_NEEDS_REVIEW:-}"
+  [ -n "$_v" ] || return 1
+  [ -n "$_target" ] && [ "${TASK_ID:-}" = "$_target" ] || return 1
+  # Same normalisation as the ps1 twin: case-insensitive, and blanks and
+  # single quotes stripped from both ends only (never from the middle).
+  while :; do case "$_v" in [[:space:]\']*) _v=${_v#?} ;; *) break ;; esac; done
+  while :; do case "$_v" in *[[:space:]\']) _v=${_v%?} ;; *) break ;; esac; done
+  _v=$(printf '%s' "$_v" | tr '[:upper:]' '[:lower:]')
+  case "$_v" in
+    false | 0) return 0 ;;
+  esac
+  return 1
 }
 
 # (D127) Resolve the authoritative task id for the CURRENT completion from the
@@ -456,6 +488,22 @@ resolve_snapshot_base() {
 
 finalize_after_doing() {
   local snapshot _tid
+  # (D127) Target the task id from the /complete URL, not the env cache, so a
+  # stale TASK_ID from a hidden claim response cannot route the diff to the
+  # wrong task. Fall back to the env-cache TASK_ID only if the URL carries no id.
+  # (W2993) Resolved first, because the no-review gate below needs it.
+  _tid=$(task_id_from_command "${COMMAND:-}")
+  [ -n "$_tid" ] || _tid="${TASK_ID:-}"
+
+  # (W2993) A task that needs no review sends no diff: no base resolution, no
+  # capture, no snapshot file, no PUT and no upload-state record. A snapshot
+  # left by an earlier attempt is removed too, so nothing in the working tree
+  # still holds this diff.
+  if task_skips_diff_upload "$_tid"; then
+    rm -f "$PROJECT_DIR/.stride-changed-files.json" 2>/dev/null || true
+    return 0
+  fi
+
   if [ -n "${TASK_BASE_REF:-}" ]; then
     # (D142) Run the base through the trust guard ONCE per process and memoize
     # the judgment. The refresh call runs AFTER the section's commands — an
@@ -471,12 +519,6 @@ finalize_after_doing() {
     fi
     snapshot=$(capture_changed_files "${SNAP_BASE_RESOLVED:-}" 2>/dev/null || printf '[]')
     printf '%s\n' "$snapshot" > "$PROJECT_DIR/.stride-changed-files.json" 2>/dev/null || true
-
-    # (D127) Target the task id from the /complete URL, not the env cache, so a
-    # stale TASK_ID from a hidden claim response cannot route the diff to the
-    # wrong task. Fall back to the env-cache TASK_ID only if the URL carries no id.
-    _tid=$(task_id_from_command "${COMMAND:-}")
-    [ -n "$_tid" ] || _tid="${TASK_ID:-}"
 
     # No-op silently if any prerequisite is missing — preserves the on-disk
     # snapshot for legacy --argjson cf consumers.
@@ -521,6 +563,12 @@ self_heal_changed_files_upload() {
   _tid=$(task_id_from_command "${COMMAND:-}")
   [ -n "$_tid" ] || _tid="${TASK_ID:-}"
   [ -n "$_tid" ] || return 0
+  # (W2993) A task that needs no review sends no diff. Checked once the target
+  # task is known, so a flag that belongs to another task never suppresses
+  # this one's heal. Not optional: the skipped finalize wrote no state file,
+  # and a missing state file would otherwise read as a failed upload and send
+  # the diff here instead.
+  task_skips_diff_upload "$_tid" && return 0
 
   # Healthy 2xx recorded for THIS task → do not re-upload (snapshot
   # semantics anchor at after_doing time; avoid pointless API load).

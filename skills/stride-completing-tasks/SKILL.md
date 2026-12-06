@@ -456,6 +456,28 @@ contract's truncation and binary conventions and writes the JSON array to
 as a fallback). The snapshot is per-project, refreshed at the end of every
 `after_doing`, and cleaned up on `after_review`.
 
+**When no diff is sent (W2993).** A task that needs no review sends no diff
+at all. When `TASK_NEEDS_REVIEW` is `false` (or `0`, in any case) the hook
+captures nothing, writes no `.stride-changed-files.json` (and removes one an
+earlier attempt left), makes no `PUT /api/tasks/:id/changed_files`, and
+writes no upload-state record — in `after_doing` and in the `before_review`
+self-heal alike. The flag is read only from `.stride-env-cache` or from the
+server's hook env for the phase, which overrides the cache; never from task
+text. It is honoured only when the cached `TASK_ID` is the task being
+completed, so a flag a nested or stale claim left for another task never
+silences this one's upload. An **absent** or empty flag is not `false`: an
+older server never sends it, so the hook uploads as before and the server's
+own discard rule decides.
+
+**The snapshot is removed after a successful upload (W2993).** Once the
+hook's `PUT` returns 2xx the server holds the diff, so the hook deletes
+`.stride-changed-files.json` rather than leaving a copy of the diff in the
+working tree. After a failure (a non-2xx, or `000` on a transport failure)
+the file is kept for the `before_review` retry. So after a successful upload
+the inline read below finds no file and sends `[]`; that is harmless,
+because the server never takes `changed_files` from the completion body —
+the hook's `PUT` is its only writer.
+
 **Working-tree semantic (v1.10.0+).** The snapshot reflects the agent's full
 working state at completion time, regardless of commit state. An agent that
 edits a file and calls `/complete` WITHOUT committing first still produces a

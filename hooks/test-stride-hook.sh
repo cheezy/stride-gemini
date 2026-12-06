@@ -9621,6 +9621,187 @@ else
 fi
 
 # ============================================================
+# Test Group 54: W2993 -- no diff for a no-review task; snapshot cleanup
+# ============================================================
+# Port of the stride plugin's Group 83. A task that needs no review
+# (TASK_NEEDS_REVIEW false in the env cache, or in the server's hook env)
+# sends no diff: no capture, no snapshot file, no PUT, in after_doing or in the
+# before_review self-heal. An ABSENT flag still uploads (older server). After a
+# 2xx PUT the snapshot file is deleted; after a failure it is kept for the
+# retry. A flag cached for ANOTHER task (nested or stale claim) never
+# suppresses this task's upload. stride's 83c (head-ref attribution record) has
+# no row here: this hook writes no attribution records. stride-hook.ps1's
+# Group 25 mirrors 54a, 54b, 54d, 54e, 54f's transport-failure row, 54g, 54h,
+# 54i and 54j.
+echo ""
+echo "=== Test Group 54: W2993 needs_review gate and snapshot cleanup ==="
+
+if ! command -v jq > /dev/null 2>&1 || ! command -v git > /dev/null 2>&1; then
+  echo "  SKIP: jq or git missing — Group 54 requires both (reuses Group 9 helpers)"
+else
+  g54_ok() { echo -e "  ${GREEN}PASS${RESET}: $1"; PASS=$((PASS + 1)); }
+  g54_no() { echo -e "  ${RED}FAIL${RESET}: $1"; FAIL=$((FAIL + 1)); }
+  g54_absent() { if [ -e "$2" ]; then g54_no "$1"; else g54_ok "$1"; fi; }
+  g54_present() { if [ -e "$2" ]; then g54_ok "$1"; else g54_no "$1"; fi; }
+  # The PUT body the stub recorded last decodes to the one tracked change.
+  g54_body_ok() {
+    extract_body "$1" 2>/dev/null | jq -e '.changed_files.encoding == "base64"
+      and (.changed_files.data | @base64d | fromjson
+      | type == "array" and length == 1 and .[0].path == "tracked.txt")' > /dev/null 2>&1
+  }
+  # g54_stub <dir> <fixture> <exit> <http-code>: Group 9's recording stub,
+  # plus the HTTP code real curl prints for -w '%{http_code}'.
+  g54_stub() {
+    mkdir -p "$1"
+    cat > "$1/curl" << CURLSTUB
+#!/usr/bin/env bash
+{ printf 'ARGS:'; for a in "\$@"; do printf ' %s' "\$a"; done; printf '\n'; } >> "$2"
+prev=""
+for a in "\$@"; do
+  case "\$prev" in -d|--data|--data-raw) printf 'BODY:\n%s\n' "\$a" >> "$2" ;; esac
+  prev="\$a"
+done
+printf '%s' "$4"
+exit $3
+CURLSTUB
+    chmod +x "$1/curl"
+  }
+  G54_COMPLETE_JSON='{"tool_input":{"command":"curl -X PATCH https://stride.example.com/api/tasks/42/complete -H \"Authorization: Bearer tok\""}}'
+
+  # g54_run <phase> <flag|ABSENT> <stub-exit> <http-code> [stale|other]
+  # Sets G54_DIR, G54_FIX and G54_RC. "stale" seeds an old snapshot first;
+  # "other" re-stamps the cache's TASK_ID (last write wins) to task 41, so the
+  # flag belongs to a different task than the one /complete names (42).
+  g54_run() {
+    G54_DIR=$(mktemp -d)
+    G54_STUB=$(mktemp -d)
+    G54_FIX="$G54_DIR/curl-call.txt"
+    g54_stub "$G54_STUB" "$G54_FIX" "$3" "$4"
+    (
+      setup_put_repo "$G54_DIR" || exit 1
+      if [ "$2" != "ABSENT" ]; then
+        printf "TASK_NEEDS_REVIEW='%s'\n" "$2" >> .stride-env-cache
+      fi
+      if [ "${5:-}" = "stale" ]; then
+        printf '[{"path":"stale.txt","diff":"marker"}]\n' > .stride-changed-files.json
+      fi
+      if [ "${5:-}" = "other" ]; then
+        printf "TASK_ID='41'\n" >> .stride-env-cache
+      fi
+      echo "$G54_COMPLETE_JSON" | CLAUDE_PROJECT_DIR="$PWD" PATH="$G54_STUB:$PATH" bash "$HOOK_SCRIPT" "$1" > /dev/null 2>&1
+    )
+    G54_RC=$?
+  }
+  g54_done() { rm -rf "$G54_DIR" "$G54_STUB"; }
+
+  # 54a: false in any spelling the server or an older cache could carry ->
+  # no capture, no snapshot, no PUT, no upload-state record.
+  for g54_v in false False 0; do
+    g54_run pre "$g54_v" 0 200
+    assert_exit "54a: after_doing with TASK_NEEDS_REVIEW=$g54_v exits 0" 0 "$G54_RC"
+    g54_absent "54a: no PUT when TASK_NEEDS_REVIEW=$g54_v" "$G54_FIX"
+    g54_absent "54a: no snapshot file when TASK_NEEDS_REVIEW=$g54_v" "$G54_DIR/.stride-changed-files.json"
+    g54_absent "54a: no upload-state record when TASK_NEEDS_REVIEW=$g54_v" "$G54_DIR/.stride-diff-upload-state"
+    g54_done
+  done
+
+  # 54b: a snapshot left by an earlier attempt is removed on the no-review exit.
+  g54_run pre false 0 200 stale
+  g54_absent "54b: a stale snapshot is removed when the task needs no review" "$G54_DIR/.stride-changed-files.json"
+  g54_absent "54b: and nothing is sent" "$G54_FIX"
+  g54_done
+
+  # 54d/54e: true, and absent (older server), both upload the unchanged
+  # payload and delete the snapshot after the 2xx.
+  for g54_v in true ABSENT; do
+    g54_run pre "$g54_v" 0 200
+    if [ -f "$G54_FIX" ] && grep -q 'https://stride.example.com/api/tasks/42/changed_files' "$G54_FIX"; then
+      g54_ok "54d: TASK_NEEDS_REVIEW=$g54_v still PUTs the diff"
+    else
+      g54_no "54d: TASK_NEEDS_REVIEW=$g54_v still PUTs the diff"
+    fi
+    if g54_body_ok "$G54_FIX"; then
+      g54_ok "54d: TASK_NEEDS_REVIEW=$g54_v sends the unchanged base64 payload"
+    else
+      g54_no "54d: TASK_NEEDS_REVIEW=$g54_v sends the unchanged base64 payload"
+    fi
+    g54_absent "54e: TASK_NEEDS_REVIEW=$g54_v snapshot deleted after the 2xx" "$G54_DIR/.stride-changed-files.json"
+    assert_contains "54e: TASK_NEEDS_REVIEW=$g54_v 2xx still recorded" "http_code=200" \
+      "$(cat "$G54_DIR/.stride-diff-upload-state" 2>/dev/null)"
+    g54_done
+  done
+
+  # 54f: a failed PUT keeps the snapshot for the before_review retry — a 500,
+  # and a transport failure.
+  g54_run pre ABSENT 0 500
+  g54_present "54f: snapshot kept after an HTTP 500" "$G54_DIR/.stride-changed-files.json"
+  g54_done
+  g54_run pre ABSENT 7 ""
+  g54_present "54f: snapshot kept after a transport failure" "$G54_DIR/.stride-changed-files.json"
+  g54_done
+
+  # 54g: the before_review self-heal sends nothing for a no-review task, even
+  # with no state file on record (which otherwise reads as a failed upload).
+  g54_run post false 0 200
+  assert_exit "54g: before_review self-heal with TASK_NEEDS_REVIEW=false exits 0" 0 "$G54_RC"
+  g54_absent "54g: the self-heal makes no PUT for a no-review task" "$G54_FIX"
+  g54_absent "54g: the self-heal writes no snapshot for a no-review task" "$G54_DIR/.stride-changed-files.json"
+  g54_done
+
+  # 54h: the self-heal for an absent flag still retries, then deletes the
+  # snapshot after its 2xx.
+  g54_run post ABSENT 0 200
+  if [ -f "$G54_FIX" ] && [ "$(grep -c '^ARGS:' "$G54_FIX")" = "1" ]; then
+    g54_ok "54h: absent flag: the self-heal makes its one retry PUT"
+  else
+    g54_no "54h: absent flag: the self-heal makes its one retry PUT"
+  fi
+  g54_absent "54h: absent flag: the self-heal deletes the snapshot after its 2xx" "$G54_DIR/.stride-changed-files.json"
+  g54_done
+
+  # 54j: a false flag cached for ANOTHER task (task 41) does not suppress the
+  # upload for task 42 — in after_doing or in the self-heal.
+  g54_run pre false 0 200 other
+  if [ -f "$G54_FIX" ] && grep -q 'https://stride.example.com/api/tasks/42/changed_files' "$G54_FIX"; then
+    g54_ok "54j: a no-review flag cached for another task still PUTs task 42's diff"
+  else
+    g54_no "54j: a no-review flag cached for another task still PUTs task 42's diff"
+  fi
+  g54_done
+  g54_run post false 0 200 other
+  if [ -f "$G54_FIX" ] && [ "$(grep -c '^ARGS:' "$G54_FIX")" = "1" ]; then
+    g54_ok "54j: and the self-heal still retries task 42's upload"
+  else
+    g54_no "54j: and the self-heal still retries task 42's upload"
+  fi
+  g54_done
+
+  # 54i: the gate's own truth table, sourced. Absent and empty are NOT false.
+  # g54_gate <flag|UNSET> [cache TASK_ID] [target task]; both ids default 42.
+  g54_gate() {
+    ( source "$HOOK_SCRIPT" 2>/dev/null || true
+      if [ "$1" = "UNSET" ]; then unset TASK_NEEDS_REVIEW; else TASK_NEEDS_REVIEW="$1"; fi
+      TASK_ID="${2-42}"
+      task_skips_diff_upload "${3-42}" && echo skip || echo upload )
+  }
+  assert_eq "54i: false skips" skip "$(g54_gate false)"
+  assert_eq "54i: FALSE skips" skip "$(g54_gate FALSE)"
+  assert_eq "54i: 0 skips" skip "$(g54_gate 0)"
+  assert_eq "54i: a quoted 'false' skips" skip "$(g54_gate "'false'")"
+  assert_eq "54i: true uploads" upload "$(g54_gate true)"
+  assert_eq "54i: 1 uploads" upload "$(g54_gate 1)"
+  assert_eq "54i: empty uploads" upload "$(g54_gate "")"
+  assert_eq "54i: unset uploads" upload "$(g54_gate UNSET)"
+  assert_eq "54i: garbage uploads" upload "$(g54_gate nope)"
+  assert_eq "54i: blanks and quotes at both ends are stripped" skip "$(g54_gate " 'False' ")"
+  assert_eq "54i: a blank inside the value is not stripped" upload "$(g54_gate "fa lse")"
+  assert_eq "54i: a quote inside the value is not stripped" upload "$(g54_gate "f'alse")"
+  assert_eq "54i: a flag cached for another task uploads" upload "$(g54_gate false 41 42)"
+  assert_eq "54i: no cached TASK_ID uploads" upload "$(g54_gate false "" 42)"
+  assert_eq "54i: no target task uploads" upload "$(g54_gate false 42 "")"
+fi
+
+# ============================================================
 # Summary
 # ============================================================
 echo ""
