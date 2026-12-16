@@ -264,7 +264,7 @@ No platform-specific configuration needed — the single `hooks.json` entry hand
 ### Gemini-Specific Notes
 
 - Hooks use `BeforeTool`/`AfterTool` events (not `PreToolUse`/`PostToolUse`)
-- Matcher targets `run_shell_command` (Gemini's shell tool name)
+- The Stride hook entries match `run_shell_command` (Gemini's shell tool name); the claim heartbeat entries match `.*`, every tool (see [The claim heartbeat](#the-claim-heartbeat))
 - Timeouts are in milliseconds (300000ms = 5 minutes)
 - **JSON-only stdout**: The hook script sends all debug/progress output to stderr; only the final structured JSON result goes to stdout (Gemini requirement)
 - Hooks are visible and manageable via `/hooks panel`, `/hooks enable`, `/hooks disable`
@@ -333,6 +333,25 @@ The two `run_shell_command` hook entries in `hooks/hooks.json` carry a **300000m
 When the budget is exceeded, Gemini CLI kills the hook process. With the early-capture fix the per-file diffs are already uploaded before your gate commands start, so a timeout no longer loses them — but the structured success JSON, the post-command snapshot refresh, and any not-yet-run gate commands are still lost, and the completion call is blocked as if the gate had failed.
 
 If your project's quality gate runs close to the ceiling, either trim the `.stride.md` `## after_doing` section (move slow steps like a full coverage run into CI) or raise the `timeout` values further in a fork of the plugin.
+
+### The claim heartbeat
+
+While you hold a claim, the hook tells Stride the agent is still working (W3252, a port of stride W3188 and W3189). The server shows the agent as alive on the board and extends the claim by 60 minutes on each heartbeat; without it a working agent looks stuck after 30 minutes and can lose a claim it is still working.
+
+- **When.** `hooks/hooks.json` runs `hooks/stride-hook.sh heartbeat` on `BeforeTool` and `hooks/stride-hook.sh heartbeat-post` on `AfterTool`, for every tool (matcher `.*`, timeout 5000 ms). A post goes out at most once a minute: `.stride/.heartbeat-last` holds the time of the last post, and a post is due only when it is more than 60 seconds old.
+- **What.** `POST /api/tasks/<id>/activity` with the body `{"claim_id":<n>,"agent_name":"<agent>","events":[{"step":"heartbeat"}],"client":{"plugin":"stride-gemini","version":"<v>"}}`, the version read from `gemini-extension.json`. Nothing else is sent: never the tool input, never hook output, never task text. Neither phase reads the hook's stdin.
+- **Which claim.** The claim response's `claim_id` is written to `.stride-env-cache` as `TASK_CLAIM_ID`, next to `TASK_ID`, and only when the claim proved the response is its own. An older server sends no `claim_id`, so no heartbeat is sent. This extension does not put `AGENT_NAME` in the cache, so `agent_name` is normally left out of the body.
+- **Where.** The API URL and token come from `.stride_auth.md` only. The URL must be `https`, or plain `http` to exactly `localhost` or `127.0.0.1`; the token goes to curl on stdin (bash) or to a child process that reads the file itself (PowerShell), never on a command line.
+- **Never in the way.** The post runs in the background with a 2-second limit and the hook always exits 0. Failures go to `.stride/heartbeat.log` (rotated past 64 KiB) as fixed fields only: task id, HTTP status, the client's exit code and a server error code. A 404 (an older server) is logged once.
+- **Between hook commands.** No tool call happens while a `.stride.md` section runs, so the section runner heartbeats between its commands, never before the first, once the last post is over 60 seconds old. It never changes the section's output or exit code. A single command that runs longer than 60 seconds sends nothing until it ends.
+- **The stop message.** A `409` with `claim_released`, `claim_expired` or `not_claim_holder` means the task is no longer yours. On the next tool call the `heartbeat-post` phase prints this fixed text, once, as `additionalContext` (and `systemMessage` for you): `this task is no longer yours - stop and run the next-task step`. Nothing from the server's response is ever added to it, and it carries no decision, so it never blocks the tool call. Any other 409 stops the heartbeat for that claim with no message, and a notice left by an older claim is dropped once the task is claimed again.
+- **Opting out.** Set `STRIDE_LIVE_REPORTING` to `0`, `false`, `off` or `no`, or put a line `live_reporting: off` in `.stride.md` outside a code fence. A stop message already pending is still delivered.
+
+What this runtime cannot promise, as the porting guide asks a port to say:
+
+- **Whether Gemini hands the stop message to the model is unverified.** The `heartbeat-post` phase prints stride's exact JSON line, whose `hookSpecificOutput.hookEventName` reads `PostToolUse` (kept byte for byte so both twins and stride print the same bytes), but nothing in this repository shows that Gemini CLI passes an `AfterTool` hook's `additionalContext` to the model, and no Gemini CLI was available to check. If it does not, the agent's next Stride API call for the task fails, because the claim is gone.
+- **`AfterTool` may not fire for a tool call that fails**, so a pending stop message waits for the next tool call that succeeds.
+- **No claim id, no heartbeat.** The claim id is read only from a claim response the hook can parse (the same shapes it reads `TASK_ID` from). A claim whose response it cannot parse writes no `TASK_CLAIM_ID`, and then only the between-command and tool-call heartbeats of a later claim can go out.
 
 ### Environment Variable Caching
 

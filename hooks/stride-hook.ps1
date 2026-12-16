@@ -24,6 +24,10 @@ $ErrorActionPreference = 'Stop'
 # StrictMode makes reading an unassigned variable an error.
 $script:AttachmentTaskText = $null
 $script:HookStartUtc = [DateTime]::UtcNow
+# (W3252, port of stride W3188) The claim's claim_id, kept as TASK_CLAIM_ID
+# for the heartbeat. Set only inside the claim arm's proven-identity branch.
+# Declared here because Set-StrictMode makes reading an unset variable an error.
+$script:TaskClaimId = ''
 
 # --- Arguments and paths ---
 $Phase = if ($args.Count -gt 0) { $args[0] } else { '' }
@@ -93,6 +97,342 @@ function Read-DirtyBaseline {
     }
     if ($map.Count -eq 0) { return $null }
     return $map
+}
+
+# --- (W3252) Heartbeat-only path, a port of stride W3188 and W3189 ----------
+# Mirror of the block of the same name in stride-hook.sh, which carries the
+# full rationale. hooks.json runs `stride-hook.sh heartbeat` before every tool
+# call and `stride-hook.sh heartbeat-post` after it (W3189); on native Windows
+# that execs this script with the same phase.
+#
+# THIS PATH NEVER READS STDIN: it is dispatched here, above the StreamReader
+# that reads the hook input, and nothing below opens standard input. The tool
+# input can hold a token.
+#
+# The post runs in a child process (`heartbeat-send <task id> <claim id>`) so
+# the tool call never waits for it. The child re-reads the token from
+# .stride_auth.md itself, so no secret ever rides in a command line. Its request
+# matches the bash twin's byte for byte: method, path, Content-Type, User-Agent,
+# Authorization and body.
+
+$script:StrideHeartbeatInterval = 60
+$script:StrideHeartbeatUa = 'curl/8.0 (stride-heartbeat)'
+# (W3189) The fixed stop text, ASCII on purpose (no BOM here, so Windows
+# PowerShell 5.1 would misread an em dash); byte-identical to the bash twin.
+$script:StrideStopNotice = 'this task is no longer yours - stop and run the next-task step'
+
+# True when STRIDE_LIVE_REPORTING is 0, false, off or no, in any case.
+function Test-StrideLiveReportingEnvOff {
+    $v = [string]$env:STRIDE_LIVE_REPORTING
+    return ($v -in @('0', 'false', 'off', 'no'))
+}
+
+# True when .stride.md holds a `live_reporting: off` line (or false, no, 0)
+# outside a ``` fence.
+function Test-StrideLiveReportingFileOff {
+    if (-not (Test-Path -LiteralPath $StrideMd -PathType Leaf)) { return $false }
+    $fence = $false
+    foreach ($l in [IO.File]::ReadAllLines($StrideMd)) {
+        if ($l -match '^[ \t]*```') { $fence = -not $fence; continue }
+        if ((-not $fence) -and ($l -imatch '^live_reporting:[ \t]*(off|false|no|0)[ \t]*\z')) { return $true }
+    }
+    return $false
+}
+
+# TASK_ID, TASK_CLAIM_ID and AGENT_NAME from the env cache, read the same
+# quote-aware way the bash twin reads them: a record starts only outside
+# quotes, so a forged line inside a multi-line description is skipped, and only
+# single-line values with no embedded quote are taken. The last record wins.
+function Read-HeartbeatCache {
+    $r = @{ TaskId = ''; ClaimId = ''; Agent = '' }
+    if (-not (Test-Path -LiteralPath $EnvCache -PathType Leaf)) { return $r }
+    $text = [IO.File]::ReadAllText($EnvCache, [Text.Encoding]::GetEncoding(28591))
+    $inq = $false
+    $esc = $false
+    foreach ($line in ($text -split "`n")) {
+        if (-not $inq) {
+            foreach ($k in @('TASK_ID', 'TASK_CLAIM_ID', 'AGENT_NAME')) {
+                if (-not $line.StartsWith("$k=", [StringComparison]::Ordinal)) { continue }
+                $v = $line.Substring($k.Length + 1)
+                if ($v.EndsWith("`r")) { $v = $v.Substring(0, $v.Length - 1) }
+                $val = ''
+                if ($v.Length -ge 2 -and $v.StartsWith("'") -and $v.EndsWith("'")) {
+                    $inner = $v.Substring(1, $v.Length - 2)
+                    if ($inner.IndexOf("'") -lt 0) { $val = $inner }
+                }
+                switch ($k) {
+                    'TASK_ID' { $r.TaskId = $val }
+                    'TASK_CLAIM_ID' { $r.ClaimId = $val }
+                    'AGENT_NAME' { $r.Agent = $val }
+                }
+            }
+        }
+        foreach ($ch in $line.ToCharArray()) {
+            if ($inq) { if ($ch -eq [char]39) { $inq = $false } }
+            elseif ($esc) { $esc = $false }
+            elseif ($ch -eq [char]92) { $esc = $true }
+            elseif ($ch -eq [char]39) { $inq = $true }
+        }
+    }
+    return $r
+}
+
+# True when a heartbeat is due: the stamp is missing, unreadable, not a number,
+# more than 60 seconds old, or in the future.
+function Test-HeartbeatDue {
+    param([string]$Stamp, [long]$Now)
+    if (-not (Test-Path -LiteralPath $Stamp -PathType Leaf)) { return $true }
+    $last = ''
+    try { $last = ([IO.File]::ReadAllText($Stamp) -split "`n")[0] } catch { return $true }
+    if ($last.EndsWith("`r")) { $last = $last.Substring(0, $last.Length - 1) }
+    if ($last -notmatch '^[0-9]{1,12}\z') { return $true }
+    $age = $Now - [long]$last
+    return (($age -gt $script:StrideHeartbeatInterval) -or ($age -lt 0))
+}
+
+# The plugin version from gemini-extension.json at the extension root (one level above hooks/), or ''.
+function Get-StridePluginVersion {
+    try {
+        $manifest = Join-Path (Join-Path (Split-Path -Parent $PSCommandPath) '..') 'gemini-extension.json'
+        if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) { return '' }
+        foreach ($l in [IO.File]::ReadAllLines($manifest)) {
+            if ($l -match '^\s*"version"\s*:\s*"([^"]*)"') {
+                $v = $Matches[1]
+                if ($v -cmatch '^[0-9A-Za-z.+-]{1,40}\z') { return $v }
+                return ''
+            }
+        }
+    } catch { }
+    return ''
+}
+
+# The request body, built by hand in the bash twin's fixed key order.
+function New-HeartbeatBody {
+    param([string]$ClaimId, [string]$Agent, [string]$Version)
+    $b = '{"claim_id":' + $ClaimId
+    if ($Agent -cmatch '^[A-Za-z0-9 ._:()/+-]{1,255}\z') { $b += ',"agent_name":"' + $Agent + '"' }
+    $b += ',"events":[{"step":"heartbeat"}]'
+    if ($Version) { $b += ',"client":{"plugin":"stride-gemini","version":"' + $Version + '"}' }
+    return ($b + '}')
+}
+
+# The production API URL and token from .stride_auth.md and nothing else: no
+# fallback to the tool input. Validated so a CR or LF never reaches a header.
+function Read-HeartbeatAuth {
+    $r = @{ Url = ''; Token = '' }
+    $auth = Join-Path $ProjectDir '.stride_auth.md'
+    if (-not (Test-Path -LiteralPath $auth -PathType Leaf)) { return $r }
+    $url = ''
+    $tok = ''
+    foreach ($l in [IO.File]::ReadAllLines($auth)) {
+        if (-not $url -and $l -match '\*\*API URL:\*\*' -and $l -match 'https?://[A-Za-z0-9._:/-]+') { $url = $Matches[0] }
+        if (-not $tok -and $l -match '\*\*API Token:\*\*' -and $l -match '`([^`]+)`') { $tok = $Matches[1] }
+    }
+    if ($url.EndsWith('/')) { $url = $url.Substring(0, $url.Length - 1) }
+    # Plain http only to a loopback API: the token rides in every heartbeat, so
+    # it never crosses a network in clear. The host is anchored exactly, as the
+    # attachment fetch anchors it, with an optional port and path; a prefix
+    # match would admit a DNS name such as 127.0.0.1.example.com.
+    if (($url -cmatch '^https?://[A-Za-z0-9._:-]+(/[A-Za-z0-9._/-]*)?\z') -and
+        (($url -cmatch '^https://') -or ($url -cmatch '^http://(localhost|127\.0\.0\.1)(:[0-9]+)?(/[A-Za-z0-9._/-]*)?\z'))) { $r.Url = $url }
+    if ($tok -cmatch '^[A-Za-z0-9._~+/=-]+\z') { $r.Token = $tok }
+    return $r
+}
+
+# One line to .stride/heartbeat.log, rotated once past 64 KiB. Fixed fields
+# only: never the token, a header or a response body.
+function Write-HeartbeatLog {
+    param([string]$Line)
+    try {
+        $dir = Join-Path $ProjectDir '.stride'
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        $log = Join-Path $dir 'heartbeat.log'
+        if ((Test-Path -LiteralPath $log -PathType Leaf) -and ((Get-Item -LiteralPath $log).Length -gt 65536)) {
+            Move-Item -Force -LiteralPath $log -Destination "$log.1"
+        }
+        $ts = [DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
+        [IO.File]::AppendAllText($log, "$ts $Line`n")
+    } catch { }
+}
+
+# (W3189) True for the 409 codes that mean this agent no longer holds the
+# claim. Any other 409 still stops the heartbeat, with no notice.
+function Test-HeartbeatStopCode {
+    param([string]$Code)
+    return ($Code -cin @('claim_released', 'claim_expired', 'not_claim_holder'))
+}
+
+# (W3189) Leaves .stride/.heartbeat-notice holding "tid:cid code", written to a
+# temp file and moved so a reader never sees half a line.
+function Write-HeartbeatNotice {
+    param([string]$TaskId, [string]$ClaimId, [string]$Code)
+    $dir = Join-Path $ProjectDir '.stride'
+    $tmp = Join-Path $dir ('.heartbeat-notice.' + [guid]::NewGuid().ToString('N'))
+    try {
+        [IO.File]::WriteAllText($tmp, "${TaskId}:${ClaimId} $Code`n")
+        Move-Item -Force -LiteralPath $tmp -Destination (Join-Path $dir '.heartbeat-notice')
+    } catch {
+        Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
+    }
+}
+
+# (W3189) The one line the PostToolUse heartbeat prints for a stop notice: exit
+# 0 with additionalContext for the model and systemMessage for the user. No
+# decision or continue key, so the tool call is never blocked.
+function Get-HeartbeatStopJson {
+    return ('{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"' + $script:StrideStopNotice +
+        '"},"systemMessage":"' + $script:StrideStopNotice + '"}')
+}
+
+# (W3189) Hands a pending stop notice to the agent exactly once. Claimed by a
+# rename, so of two racing heartbeats only one prints; printed only while the
+# env cache still names the same task:claim pair, else dropped. Runs before the
+# due check and whatever STRIDE_LIVE_REPORTING says.
+function Invoke-HeartbeatNoticeDelivery {
+    $dir = Join-Path $ProjectDir '.stride'
+    $notice = Join-Path $dir '.heartbeat-notice'
+    if (-not (Test-Path -LiteralPath $notice -PathType Leaf)) { return }
+    $taken = Join-Path $dir ('.heartbeat-notice-taken.' + $PID)
+    try { [IO.File]::Move($notice, $taken) } catch { return }
+    $line = ''
+    try { $line = ([IO.File]::ReadAllText($taken) -split "`n")[0] } catch { }
+    Remove-Item -Force -LiteralPath $taken -ErrorAction SilentlyContinue
+    if ($line.EndsWith("`r")) { $line = $line.Substring(0, $line.Length - 1) }
+    $pair = ($line -split ' ', 2)[0]
+    $c = Read-HeartbeatCache
+    if (-not $c.TaskId -or -not $c.ClaimId) { return }
+    if ($pair -cne ($c.TaskId + ':' + $c.ClaimId)) { return }
+    [Console]::Out.Write((Get-HeartbeatStopJson) + "`n")
+    [Console]::Out.Flush()
+}
+
+# The post, run in the `heartbeat-send` child. Always returns; never throws.
+function Send-StrideHeartbeat {
+    param([string]$TaskId, [string]$ClaimId)
+    if ($TaskId -notmatch '^[0-9]{1,18}\z' -or $ClaimId -notmatch '^[0-9]{1,18}\z') { return }
+    $dir = Join-Path $ProjectDir '.stride'
+    $auth = Read-HeartbeatAuth
+    if (-not $auth.Url -or -not $auth.Token) { return }
+    $cache = Read-HeartbeatCache
+    $body = New-HeartbeatBody -ClaimId $ClaimId -Agent $cache.Agent -Version (Get-StridePluginVersion)
+    $code = '000'
+    $text = ''
+    $transport = ''
+    try {
+        $resp = Invoke-WebRequest -Uri ($auth.Url + '/api/tasks/' + $TaskId + '/activity') -Method Post `
+            -Headers @{ Authorization = 'Bearer ' + $auth.Token } -ContentType 'application/json' `
+            -Body ([Text.Encoding]::UTF8.GetBytes($body)) -UserAgent $script:StrideHeartbeatUa `
+            -UseBasicParsing -TimeoutSec 2 -MaximumRedirection 0 -ErrorAction Stop
+        $code = ([int]$resp.StatusCode).ToString()
+        $content = $resp.Content
+        if ($content -is [byte[]]) { $content = [Text.Encoding]::UTF8.GetString($content) }
+        $text = [string]$content
+    } catch {
+        $ex = $_.Exception
+        $hasResponse = $false
+        try {
+            if ($ex.PSObject.Properties.Match('Response').Count -gt 0 -and $null -ne $ex.Response) {
+                $code = ([int]$ex.Response.StatusCode).ToString()
+                $hasResponse = $true
+            }
+        } catch { }
+        if ($hasResponse) {
+            try {
+                if ($_.ErrorDetails -and $_.ErrorDetails.Message) {
+                    $text = [string]$_.ErrorDetails.Message
+                } elseif ($ex.Response -is [System.Net.WebResponse]) {
+                    $reader = New-Object System.IO.StreamReader($ex.Response.GetResponseStream())
+                    $text = $reader.ReadToEnd()
+                }
+            } catch { }
+        } else {
+            $msg = [string]$ex.Message
+            $transport = if ($msg -match '(?i)time(d)?[ -]?out|canceled|cancelled') { 'timeout' } else { 'transport' }
+        }
+    }
+    $err = ''
+    if ($text -match '"error"\s*:\s*"([a-z_]{1,40})"') { $err = $Matches[1] }
+    if ($code -match '^2[0-9][0-9]\z') {
+        Remove-Item -Force -LiteralPath (Join-Path $dir '.heartbeat-404') -ErrorAction SilentlyContinue
+        if ($text -notmatch '"directive"\s*:\s*null') { Write-HeartbeatLog "task=$TaskId http=$code directive_ignored" }
+    } elseif ($code -eq '404') {
+        $marker = Join-Path $dir '.heartbeat-404'
+        if (-not (Test-Path -LiteralPath $marker)) {
+            try { [IO.File]::WriteAllText($marker, '') } catch { }
+            $e404 = if ($err) { $err } else { 'not_found' }
+            Write-HeartbeatLog "task=$TaskId http=404 error=$e404 (logged once)"
+        }
+    } elseif ($code -eq '409') {
+        # (W3189) The three claim-gone codes also leave a stop notice.
+        if (Test-HeartbeatStopCode -Code $err) { Write-HeartbeatNotice -TaskId $TaskId -ClaimId $ClaimId -Code $err }
+        try { [IO.File]::WriteAllText((Join-Path $dir '.heartbeat-stopped'), "${TaskId}:${ClaimId}`n") } catch { }
+        $e409 = if ($err) { $err } else { 'conflict' }
+        Write-HeartbeatLog "task=$TaskId http=409 error=$e409 stopped"
+    } elseif ($transport) {
+        Write-HeartbeatLog "task=$TaskId http=000 error=$transport"
+    } else {
+        $suffix = if ($err) { " error=$err" } else { '' }
+        Write-HeartbeatLog "task=$TaskId http=$code$suffix"
+    }
+}
+
+# The foreground half: decide, stamp, spawn the child, return.
+function Invoke-StrideHeartbeat {
+    if (-not (Test-Path -LiteralPath $StrideMd -PathType Leaf)) { return }
+    if (-not (Test-Path -LiteralPath $EnvCache -PathType Leaf)) { return }
+    if (Test-StrideLiveReportingEnvOff) { return }
+    $dir = Join-Path $ProjectDir '.stride'
+    $stamp = Join-Path $dir '.heartbeat-last'
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    if (-not (Test-HeartbeatDue -Stamp $stamp -Now $now)) { return }
+    $c = Read-HeartbeatCache
+    if ($c.TaskId -notmatch '^[0-9]{1,18}\z' -or $c.ClaimId -notmatch '^[0-9]{1,18}\z') { return }
+    $stoppedFile = Join-Path $dir '.heartbeat-stopped'
+    if (Test-Path -LiteralPath $stoppedFile -PathType Leaf) {
+        $stopped = ''
+        try { $stopped = ([IO.File]::ReadAllText($stoppedFile) -split "`n")[0] } catch { }
+        if ($stopped -eq ($c.TaskId + ':' + $c.ClaimId)) { return }
+    }
+    if (Test-StrideLiveReportingFileOff) { return }
+    $auth = Read-HeartbeatAuth
+    if (-not $auth.Url -or -not $auth.Token) { return }
+    # Stamp BEFORE sending, and send nothing when the stamp cannot be written.
+    $tmp = Join-Path $dir ('.heartbeat-last.' + [guid]::NewGuid().ToString('N'))
+    try {
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        [IO.File]::WriteAllText($tmp, "$now`n")
+        Move-Item -Force -LiteralPath $tmp -Destination $stamp
+    } catch {
+        Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
+        return
+    }
+    $sp = @{
+        FilePath               = (Get-Process -Id $PID).Path
+        ArgumentList           = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+            ('"' + $PSCommandPath + '"'), 'heartbeat-send', $c.TaskId, $c.ClaimId)
+        RedirectStandardOutput = (Join-Path $dir '.heartbeat-child.out')
+        RedirectStandardError  = (Join-Path $dir '.heartbeat-child.err')
+    }
+    if ($env:OS -eq 'Windows_NT') { $sp.WindowStyle = 'Hidden' }
+    Start-Process @sp | Out-Null
+}
+
+# (W3189) PostToolUse runs `heartbeat-post`, the only phase that delivers a
+# stop notice; PreToolUse runs `heartbeat`.
+if ($Phase -eq 'heartbeat-post') {
+    try { Invoke-HeartbeatNoticeDelivery } catch { }
+    try { Invoke-StrideHeartbeat } catch { }
+    exit 0
+}
+if ($Phase -eq 'heartbeat') {
+    try { Invoke-StrideHeartbeat } catch { }
+    exit 0
+}
+if ($Phase -eq 'heartbeat-send') {
+    $hbTask = if ($args.Count -gt 1) { [string]$args[1] } else { '' }
+    $hbClaim = if ($args.Count -gt 2) { [string]$args[2] } else { '' }
+    try { Send-StrideHeartbeat -TaskId $hbTask -ClaimId $hbClaim } catch { }
+    exit 0
 }
 
 # Exit early if no phase argument or no .stride.md
@@ -1426,6 +1766,10 @@ if ($HookName -eq 'before_doing') {
             $taskRawText = $null
             $taskIsBare = $false
             $taskFromPersisted = $false
+            # (W3252, port of stride W3188) The root object of THIS call's own
+            # response (shapes 1-3), where claim_id sits beside `data`. Shape 4
+            # (the persisted file) never sets it, as the bash twin does not.
+            $claimRoot = $null
 
             # Shape 1: host wraps API JSON inside tool_response.stdout as a string
             if ($response -is [PSCustomObject] -and $response.PSObject.Properties.Name -contains 'stdout') {
@@ -1442,10 +1786,12 @@ if ($HookName -eq 'before_doing') {
                         ($innerObj.data.PSObject.Properties.Name -contains 'id') -and $innerObj.data.id) {
                         $taskJson = $innerObj.data
                         $taskRawText = [string]$response.stdout
+                        $claimRoot = $innerObj
                     } elseif (($innerProps -contains 'id') -and $innerObj.id) {
                         $taskJson = $innerObj
                         $taskRawText = [string]$response.stdout
                         $taskIsBare = $true
+                        $claimRoot = $innerObj
                     }
                 } catch {
                     # stdout not parseable — fall through
@@ -1464,10 +1810,12 @@ if ($HookName -eq 'before_doing') {
                         ($responseObj.data.PSObject.Properties.Name -contains 'id') -and $responseObj.data.id) {
                         $taskJson = $responseObj.data
                         $taskRawText = $response
+                        $claimRoot = $responseObj
                     } elseif (($responseObjProps -contains 'id') -and $responseObj.id) {
                         $taskJson = $responseObj
                         $taskRawText = $response
                         $taskIsBare = $true
+                        $claimRoot = $responseObj
                     }
                 } catch {
                     # Response not parseable JSON — skip caching
@@ -1483,9 +1831,11 @@ if ($HookName -eq 'before_doing') {
                 $responseProps = $response.PSObject.Properties.Name
                 if (($responseProps -contains 'data') -and $response.data -and $response.data.id) {
                     $taskJson = $response.data
+                    $claimRoot = $response
                 } elseif (($responseProps -contains 'id') -and $response.id) {
                     $taskJson = $response
                     $taskIsBare = $true
+                    $claimRoot = $response
                 }
             }
 
@@ -1552,6 +1902,18 @@ if ($HookName -eq 'before_doing') {
                     if (-not (Test-ClaimIdentityProven -Task $taskJson -CommandText $Command -Require $taskFromPersisted)) {
                         [Console]::Error.WriteLine('stride-hook: the claim response is not proven to be the task this claim asked for; not writing the task file')
                     } else {
+                        # (W3252, port of stride W3188) The claim's claim_id,
+                        # kept as TASK_CLAIM_ID for the heartbeat - from THIS
+                        # call's own response, and only once it proved the
+                        # identity, as the bash twin does. It sits at the
+                        # envelope root beside `hook`. Only a positive whole
+                        # number counts.
+                        if (($claimRoot -is [PSCustomObject]) -and
+                            ($claimRoot.PSObject.Properties.Name -contains 'claim_id') -and
+                            (($claimRoot.claim_id -is [int]) -or ($claimRoot.claim_id -is [long])) -and
+                            ($claimRoot.claim_id -gt 0)) {
+                            $script:TaskClaimId = [string]$claimRoot.claim_id
+                        }
                         $taskText = $null
                         if ($taskRawText) {
                             if ($taskIsBare) {
@@ -1603,6 +1965,9 @@ if ($HookName -eq 'before_doing') {
                     "TASK_COMPLEXITY=" + (ConvertTo-EnvCacheValue $taskJson.complexity)
                     "TASK_PRIORITY=" + (ConvertTo-EnvCacheValue $taskJson.priority)
                 )
+                if ($script:TaskClaimId -match '^[0-9]{1,18}\z') {
+                    $cacheLines += "TASK_CLAIM_ID=" + (ConvertTo-ShSingleQuoted -Value $script:TaskClaimId)
+                }
                 $cacheLines | Set-Content -Path $EnvCache -Encoding UTF8
             } elseif (Test-Path $EnvCache) {
                 # (W1086/D142) No parseable response and no usable persisted
@@ -1611,7 +1976,7 @@ if ($HookName -eq 'before_doing') {
                 # TASK_BASE_REF (and its trust marker) NOW — even if this process
                 # dies before Invoke-FinalizeBeforeDoing rewrites it, a base from
                 # a previous task or session must never survive a claim.
-                $preserved = @(Get-Content $EnvCache -Encoding UTF8 | Where-Object { $_ -notmatch '^TASK_BASE_REF=' -and $_ -notmatch '^TASK_BASE_REF_TRUSTED=' })
+                $preserved = @(Get-Content $EnvCache -Encoding UTF8 | Where-Object { $_ -notmatch '^TASK_BASE_REF=' -and $_ -notmatch '^TASK_BASE_REF_TRUSTED=' -and $_ -notmatch '^TASK_CLAIM_ID=' })
                 if ($preserved.Count -gt 0) {
                     $preserved | Set-Content -Path $EnvCache -Encoding UTF8
                 } else {
@@ -2173,6 +2538,11 @@ function Invoke-StrideSection {
     $secCmdTotal = $secCmdList.Count
 
     foreach ($execTrimmed in $secCmdList) {
+        # (W3252, port of stride W3189) Between commands - never before the
+        # first - heartbeat when one is due by the 60-second rule, as the bash
+        # twin's run_stride_section does. It never reads stdin or prints, and
+        # never changes the section's output or exit code.
+        if ($secCmdIndex -gt 0) { try { $null = Invoke-StrideHeartbeat } catch { } }
         $secStdoutFile = [System.IO.Path]::GetTempFileName()
         $secStderrFile = [System.IO.Path]::GetTempFileName()
 
