@@ -9811,6 +9811,9 @@ fi
 # and as hex. The stand-in is stride's Group 84 server, unchanged.
 echo ""
 echo "=== Test Group 55: W3252 heartbeat while a task is claimed, and the 409 stop message ==="
+# (W3264) An inherited session id would now send a session signal from the
+# no-claim cases below and change their counts.
+unset GEMINI_SESSION_ID CLAUDE_SESSION_ID
 
 G55_DIR="$TMPDIR_TEST/w3252"
 G55_TOKEN="g55_fake_tok_5d1e"
@@ -10201,8 +10204,14 @@ G55PY
       -e 's#^\# The plugin version from \.claude-plugin/plugin\.json beside this script, or$#\# The plugin version from gemini-extension.json at the extension root (one level above hooks/), or#' \
       -e 's#_dir/\.\./\.claude-plugin/plugin\.json#_dir/../gemini-extension.json#' \
       -e 's#\\"plugin\\":\\"stride\\"#\\"plugin\\":\\"stride-gemini\\"#' \
-      -e 's#would make Claude$#would make Gemini#' -e 's#^  \# Code (or a test#  \# (or a test#')
-    assert_eq "55m: the heartbeat block is stride's, but for the manifest path and plugin name" \
+      -e 's#would make Claude$#would make Gemini#' -e 's#^  \# Code (or a test#  \# (or a test#' \
+      -e 's#^\# id itself\. CLAUDE_SESSION_ID wins, because it belongs to this process; else$#\# id itself. GEMINI_SESSION_ID (else CLAUDE_SESSION_ID) wins, as it belongs to this process; else#' \
+      -e 's#stride_session_id_ok "\${CLAUDE_SESSION_ID:-}"#stride_session_id_ok "${GEMINI_SESSION_ID:-${CLAUDE_SESSION_ID:-}}"#' \
+      -e 's#stride_sha256_text "\$CLAUDE_SESSION_ID"#stride_sha256_text "${GEMINI_SESSION_ID:-${CLAUDE_SESSION_ID:-}}"#' \
+      -e 's#the hash the stdin-reading Bash path left#the hash the stdin-reading shell-tool path left#')
+    # (W3264) Since stride W3261 the block also carries the session signal; the
+    # four rules above are this port's session-id source, GEMINI_SESSION_ID first.
+    assert_eq "55m: the heartbeat block is stride's, but for the manifest path, plugin name and session-id source" \
       "same" "$([ -n "$G55_MINE" ] && [ "$G55_MINE" = "$G55_THEIRS" ] && echo same || echo differs)"
     g55_reset; rm -f "$G55_P/.stride/.heartbeat-last"
     (CLAUDE_PROJECT_DIR="$G55_P" bash "$G55_REF" heartbeat < /dev/null > /dev/null 2>&1); g55_wait 1 > /dev/null
@@ -10219,8 +10228,8 @@ G55PY
   fi
 
   # --- 55n: the docs ---
-  assert_eq "55n: the CHANGELOG's top section names W3252 with stride W3188 and W3189" "1" \
-    "$(awk '/^## \[/{n++} n == 1' "$SCRIPT_DIR/../CHANGELOG.md" | grep -c 'W3252.*W3188.*W3189')"
+  assert_eq "55n: the CHANGELOG's 1.58.0 section names W3252 with stride W3188 and W3189" "1" \
+    "$(awk '/^## \[/{f = ($0 ~ /^## \[1\.58\.0\]/)} f' "$SCRIPT_DIR/../CHANGELOG.md" | grep -c 'W3252.*W3188.*W3189')"
   assert_contains "55n: the README documents the opt-out" "STRIDE_LIVE_REPORTING" "$(cat "$SCRIPT_DIR/../README.md")"
   assert_contains "55n: the README quotes the stop message" "this task is no longer yours - stop and run the next-task step" "$(cat "$SCRIPT_DIR/../README.md")"
   assert_contains "55n: SECURITY.md names what the heartbeat sends" "/api/tasks/<id>/activity" "$(cat "$SCRIPT_DIR/../SECURITY.md" 2>/dev/null)"
@@ -10245,6 +10254,500 @@ G55PY
 
   kill "$G55_SRV_PID" 2>/dev/null || :
   wait "$G55_SRV_PID" 2>/dev/null || :
+fi
+
+# ============================================================
+# Test Group 56: W3264 -- the session signal between tasks
+# (a port of stride W3261)
+# ============================================================
+# While no task is claimed, the heartbeat path posts
+# POST /api/agent_sessions/signal at most once a minute, carrying the SHA-256
+# of Gemini's session id (never the id), the agent name, the hook section
+# (after_review or after_goal) when one is running, and the client. Driven
+# against Group 55's stand-in API, on a server of its own. Mirrors stride's
+# Group 85.
+echo ""
+echo "=== Test Group 56: W3264 session signal between tasks ==="
+
+unset GEMINI_SESSION_ID CLAUDE_SESSION_ID
+G56_DIR="$TMPDIR_TEST/w3264"
+mkdir -p "$G56_DIR"
+
+if ! command -v python3 > /dev/null 2>&1 || ! command -v curl > /dev/null 2>&1 \
+   || ! command -v jq > /dev/null 2>&1 || [ ! -f "${G55_DIR:-/nonexistent}/srv.py" ]; then
+  echo "  SKIP: 56a-56m: python3, curl, jq or Group 55's stand-in server missing"
+else
+  # Re-point Group 55's helpers (g55_proj, g55_wait, g55_last, ...) at a
+  # server of this group's own.
+  G55_SRV="$G56_DIR/srv"
+  G55_LOG="$G56_DIR/requests.log"
+  mkdir -p "$G55_SRV/api/tasks/4242" "$G55_SRV/api/agent_sessions"
+  python3 "$G55_DIR/srv.py" "$G55_SRV" "$G56_DIR/port" "$G55_LOG" > /dev/null 2>&1 &
+  G56_SRV_PID=$!
+  for _g56_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -s "$G56_DIR/port" ] && break
+    sleep 0.25
+  done
+  G55_API="http://127.0.0.1:$(cat "$G56_DIR/port" 2>/dev/null)"
+  G55_ACT="$G55_SRV/api/tasks/4242/activity"
+  G56_SIG="$G55_SRV/api/agent_sessions/signal"
+  G56_SID="sess-56-0b7c"
+  g56_sha() { printf '%s' "$1" | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'; }
+  G56_KEY=$(g56_sha "$G56_SID")
+  G56_CLIENT='"client":{"plugin":"stride-gemini","version":"'"$G55_VER"'"}'
+  G56_BODY='{"session_key":"'"$G56_KEY"'",'"$G56_CLIENT"'}'
+  G56_BODY_AGENT='{"session_key":"'"$G56_KEY"'","agent_name":"Claude Opus 5.5",'"$G56_CLIENT"'}'
+
+  g56_reset() { g55_reset; rm -f "$G56_SIG".status "$G56_SIG".sleep "$G56_SIG".body; }
+  # g56_proj <name> -> a project with no claimed task and no session key yet.
+  g56_proj() {
+    local _d
+    _d=$(g55_proj "56-$1")
+    rm -f "$_d/.stride-env-cache"
+    printf '%s' "$_d"
+  }
+  # g56_run <project> [script] [phase] -> G56_RC, G56_OUT (stdout), G56_MS
+  g56_run() {
+    local _s="${2:-$HOOK_SCRIPT}" _p="${3:-heartbeat}" _t0
+    _t0=$(g55_now_ms)
+    case "$_s" in
+      *.ps1) G56_OUT=$(GEMINI_PROJECT_DIR="$1" pwsh -NoProfile -File "$_s" "$_p" < /dev/null 2>/dev/null) ;;
+      *) G56_OUT=$(GEMINI_PROJECT_DIR="$1" bash "$_s" "$_p" < /dev/null 2>/dev/null) ;;
+    esac
+    G56_RC=$?
+    G56_MS=$(( $(g55_now_ms) - _t0 ))
+  }
+  # g56_shell_call <project> <phase> [session id] -- a run_shell_command hook
+  # input, the only path that reads .session_id.
+  g56_shell_call() {
+    jq -nc --arg s "${3:-$G56_SID}" '{session_id:$s,tool_name:"run_shell_command",tool_input:{command:"echo hi"}}' \
+      | GEMINI_PROJECT_DIR="$1" bash "${4:-$HOOK_SCRIPT}" "$2" > /dev/null 2>&1
+  }
+  g56_sstamp() { printf '%s\n' "$(( $(date +%s) + $2 ))" > "$1/.stride/.session-signal-last"; }
+  g56_paths() { [ -f "$G55_LOG" ] && jq -r .path "$G55_LOG" | sort | uniq -c | awk '{print $2"="$1}' | tr '\n' ' '; }
+  g56_has() { [ -e "$1" ] && echo yes || echo no; }
+  g56_logwait() { # <file> <text>
+    local _i=0
+    while ! grep -qF "$2" "$1" 2>/dev/null && [ "$_i" -lt 40 ]; do sleep 0.1; _i=$((_i + 1)); done
+    cat "$1" 2>/dev/null
+  }
+  # g56_post_api <project> <endpoint> <response json> [script] -- the AfterTool
+  # of a completion or mark_reviewed curl, as Gemini CLI delivers it.
+  g56_post_api() {
+    jq -nc --arg s "$G56_SID" --arg c "curl -sS -X PATCH $G55_API/api/tasks/4242/$2 -d @p.json" \
+      --arg r "$3" '{session_id:$s,tool_name:"run_shell_command",tool_input:{command:$c},tool_response:{stdout:$r}}' \
+      | GEMINI_PROJECT_DIR="$1" bash "${4:-$HOOK_SCRIPT}" post > /dev/null 2>&1
+  }
+
+  # --- 56a (matrix row 0): a signal once a minute with no claim ---
+  g56_reset
+  G56_D=$(g56_proj a)
+  g56_shell_call "$G56_D" pre
+  assert_eq "56a: the shell-tool path leaves the SHA-256 of the session id" "$G56_KEY" \
+    "$(cat "$G56_D/.stride/.session-key" 2>/dev/null)"
+  assert_eq "56a: and the shell call itself sends nothing" "0" "$(g55_quiet)"
+  g56_run "$G56_D"
+  assert_eq "56a: the hook exits 0 and prints nothing" "0|" "$G56_RC|$G56_OUT"
+  assert_eq "56a: exactly one POST" "1" "$(g55_wait 1)"
+  assert_eq "56a: POST to /api/agent_sessions/signal" "POST /api/agent_sessions/signal" \
+    "$(g55_last '.method + " " + .path')"
+  assert_eq "56a: the exact body, with this port's client" "$G56_BODY" "$(g55_last .body)"
+  assert_eq "56a: the token, JSON and the curl-like agent" \
+    "Bearer $G55_TOKEN|application/json|curl/8.0 (stride-heartbeat)" "$(g55_last '.auth + "|" + .ctype + "|" + .ua')"
+  assert_eq "56a: the session key is 64 lowercase hex" "yes" \
+    "$(g55_last '.body | fromjson | .session_key' | grep -qE '^[0-9a-f]{64}$' && echo yes || echo no)"
+  assert_eq "56a: no task heartbeat stamp is written" "no" "$(g56_has "$G56_D/.stride/.heartbeat-last")"
+  g56_run "$G56_D"; g56_run "$G56_D" "$HOOK_SCRIPT" heartbeat-post
+  assert_eq "56a: nothing more within 60 seconds" "1" "$(g55_quiet)"
+  for _g56_try in 1 2 3 4 5; do
+    _g56_t0=$(date +%s); printf '%s\n' "$(( _g56_t0 - 60 ))" > "$G56_D/.stride/.session-signal-last"
+    g56_run "$G56_D"
+    [ "$(date +%s)" = "$_g56_t0" ] && break
+    sleep 1
+  done
+  assert_eq "56a: exactly 60 seconds is not over 60" "1" "$(g55_quiet)"
+  g56_sstamp "$G56_D" -61; g56_run "$G56_D"
+  assert_eq "56a: over 60 seconds sends again" "2" "$(g55_wait 2)"
+  assert_eq "56a: the raw session id is never sent" "no" \
+    "$(grep -qF "$G56_SID" "$G55_LOG" && echo yes || echo no)"
+  assert_eq "56a: nor stored under .stride/" "no" \
+    "$(cat "$G56_D/.stride/"* "$G56_D/.stride/".* 2>/dev/null | grep -qF "$G56_SID" && echo yes || echo no)"
+  # A fresh task heartbeat stamp never delays the signal: the stamps are separate.
+  g56_reset; rm -f "$G56_D/.stride/.session-signal-last"; g55_stamp "$G56_D" -5
+  g56_run "$G56_D"
+  assert_eq "56a: a fresh .heartbeat-last does not hold back the first signal" "1" "$(g55_wait 1)"
+  # The agent name comes from a cache that names no claim.
+  g56_reset; rm -f "$G56_D/.stride/.session-signal-last"
+  printf "AGENT_NAME='Claude Opus 5.5'\n" > "$G56_D/.stride-env-cache"
+  g56_run "$G56_D"
+  assert_eq "56a: a cache with no claim still sends the signal, with its agent" "$G56_BODY_AGENT" \
+    "$(g55_wait 1 > /dev/null; g55_last .body)"
+
+  # --- 56b (matrix row 1): claim present means no signal ---
+  g56_reset
+  G56_D=$(g55_proj 56-b); g56_shell_call "$G56_D" pre; g55_stamp "$G56_D" -61
+  g56_run "$G56_D"
+  assert_eq "56b: a claimed task gets its heartbeat and no signal" "/api/tasks/4242/activity=1 " \
+    "$(g55_wait 1 > /dev/null; sleep 0.5; g56_paths)"
+  assert_eq "56b: with the body it always had" "$G55_BODY" "$(g55_last .body)"
+  g56_reset; g55_stamp "$G56_D" -30
+  g56_run "$G56_D"
+  assert_eq "56b: no heartbeat due and a claim held sends nothing" "0" "$(g55_quiet)"
+
+  # --- 56c: the activity names the hook section running now ---
+  g56_reset
+  G56_D=$(g56_proj c); g56_shell_call "$G56_D" pre
+  HOOK_NAME=after_goal g56_run "$G56_D"
+  assert_eq "56c: an inherited HOOK_NAME never names an activity" "false" \
+    "$(g55_wait 1 > /dev/null; g55_last '.body | fromjson | has("activity")')"
+  g56_reset
+  G56_D=$(g55_proj 56-c2)
+  cat > "$G56_D/.stride.md" <<'G56MD'
+## before_review
+
+```bash
+true
+```
+
+## after_review
+
+```bash
+printf '%s\n' $(( $(date +%s) - 61 )) > "$GEMINI_PROJECT_DIR/.stride/.session-signal-last"
+true
+```
+
+## after_goal
+
+```bash
+printf '%s\n' $(( $(date +%s) - 61 )) > "$GEMINI_PROJECT_DIR/.stride/.session-signal-last"
+true
+```
+G56MD
+  g56_sstamp "$G56_D" -10; g55_stamp "$G56_D" -61
+  G56_DONE=$(jq -nc '{data:{id:4242,identifier:"W9001",needs_review:false,parent_id:11},hooks:[{name:"after_doing"},{name:"before_review"},{name:"after_goal",env:{GOAL_ID:"11"}}]}')
+  g56_post_api "$G56_D" complete "$G56_DONE"
+  assert_eq "56c: the completion records its claim as completed" "4242:777" \
+    "$(cat "$G56_D/.stride/.heartbeat-completed" 2>/dev/null)"
+  g55_wait 1 > /dev/null; sleep 0.5
+  assert_eq "56c: after_goal sends a signal and no task heartbeat goes out" \
+    "/api/agent_sessions/signal=1 " "$(g56_paths)"
+  assert_eq "56c: with the exact after_goal body" \
+    '{"session_key":"'"$G56_KEY"'","agent_name":"Claude Opus 5.5","activity":"after_goal",'"$G56_CLIENT"'}' \
+    "$(g55_last .body)"
+  g56_reset; g55_stamp "$G56_D" -61
+  g56_post_api "$G56_D" mark_reviewed "$(jq -nc '{data:{id:4242,identifier:"W9001"},hooks:[{name:"after_review"}]}')"
+  assert_eq "56c: a mark_reviewed after_review section names after_review" \
+    "/api/agent_sessions/signal=1 after_review" "$(g55_wait 1 > /dev/null; sleep 0.5; g56_paths)$(g55_last '.body | fromjson | .activity')"
+
+  # --- 56d (matrix row 3): each opt-out sends nothing ---
+  g56_reset
+  G56_D=$(g56_proj d); g56_shell_call "$G56_D" pre
+  for _g56_v in 0 off FALSE no; do
+    STRIDE_LIVE_REPORTING="$_g56_v" g56_run "$G56_D"
+    assert_eq "56d: STRIDE_LIVE_REPORTING=$_g56_v sends no signal and stamps nothing" "0|no" \
+      "$(g55_quiet)|$(g56_has "$G56_D/.stride/.session-signal-last")"
+  done
+  printf 'live_reporting: off\n\n## before_doing\n```bash\n```\n' > "$G56_D/.stride.md"
+  g56_run "$G56_D"
+  assert_eq "56d: a live_reporting: off line sends no signal" "0|no" \
+    "$(g55_quiet)|$(g56_has "$G56_D/.stride/.session-signal-last")"
+  G56_D=$(g56_proj d2); g56_shell_call "$G56_D" pre; rm -f "$G56_D/.stride_auth.md"
+  g56_run "$G56_D"
+  assert_eq "56d: no .stride_auth.md sends nothing" "0|no" \
+    "$(g55_quiet)|$(g56_has "$G56_D/.stride/.session-signal-last")"
+  G56_D=$(g56_proj d3); g56_shell_call "$G56_D" pre
+  printf -- '- **API URL:** `http://stride.example.invalid`\n- **API Token:** `%s`\n' "$G55_TOKEN" > "$G56_D/.stride_auth.md"
+  g56_run "$G56_D"
+  assert_eq "56d: plain http off loopback sends nothing" "0|no" \
+    "$(g55_quiet)|$(g56_has "$G56_D/.stride/.session-signal-last")"
+
+  # --- 56e (matrix row 2): a hanging server never slows the tool call ---
+  g56_reset
+  G56_D=$(g56_proj e); g56_shell_call "$G56_D" pre; echo 5 > "$G56_SIG.sleep"
+  g56_run "$G56_D"
+  assert_eq "56e: exit 0 and under 1.5 s ($G56_MS ms)" "0|yes" "$G56_RC|$([ "$G56_MS" -lt 1500 ] && echo yes || echo no)"
+  assert_contains "56e: the timeout is logged" "signal http=000 curl_exit=28" \
+    "$(g56_logwait "$G56_D/.stride/heartbeat.log" curl_exit=28)"
+  rm -f "$G56_SIG.sleep"
+
+  # --- 56f (matrix row 2): a 404 from an older server is logged once ---
+  g56_reset
+  G56_D=$(g56_proj f); g56_shell_call "$G56_D" pre
+  echo 404 > "$G56_SIG.status"; printf '{"error":"not_found"}' > "$G56_SIG.body"
+  g56_run "$G56_D"; g55_wait 1 > /dev/null; sleep 0.3
+  rm -f "$G56_D/.stride/.session-signal-last"
+  g56_run "$G56_D"; g55_wait 2 > /dev/null; sleep 0.3
+  assert_eq "56f: two signals, one 404 line, exit 0" "2|1|0" \
+    "$(g55_count)|$(grep -c 'signal http=404' "$G56_D/.stride/heartbeat.log")|$G56_RC"
+  rm -f "$G56_SIG.status" "$G56_SIG.body" "$G56_D/.stride/.session-signal-last"
+  g56_run "$G56_D"; g55_wait 3 > /dev/null; sleep 0.3
+  assert_eq "56f: a 202 clears the logged-once marker" "no" "$(g56_has "$G56_D/.stride/.session-signal-404")"
+
+  # --- 56g (matrix row 2): 429s, 401, 403 and 422 are logged, never fatal ---
+  for _g56_c in 429:too_many_sessions 429:rate_limited 401:unauthorized 403:forbidden 422:invalid_session_key; do
+    g56_reset
+    _g56_st=${_g56_c%%:*}; _g56_er=${_g56_c#*:}
+    G56_D=$(g56_proj "g-$_g56_er"); g56_shell_call "$G56_D" pre
+    echo "$_g56_st" > "$G56_SIG.status"; printf '{"error":"%s"}' "$_g56_er" > "$G56_SIG.body"
+    g56_run "$G56_D"
+    assert_eq "56g: a $_g56_st $_g56_er exits 0 and prints nothing" "0|" "$G56_RC|$G56_OUT"
+    assert_contains "56g: and is logged with its code" "signal http=$_g56_st curl_exit=0 error=$_g56_er" \
+      "$(g56_logwait "$G56_D/.stride/heartbeat.log" "error=$_g56_er")"
+    g56_run "$G56_D" "$HOOK_SCRIPT" heartbeat-post
+    assert_eq "56g: no stop notice, no stopped pair and no stop message" "no|no|" \
+      "$(g56_has "$G56_D/.stride/.heartbeat-notice")|$(g56_has "$G56_D/.stride/.heartbeat-stopped")|$G56_OUT"
+  done
+  rm -f "$G56_SIG.status" "$G56_SIG.body"
+  assert_eq "56g: no log line carries the key or the token" "no" \
+    "$(cat "$G56_DIR"/../w3252/proj-56-*/.stride/heartbeat.log 2>/dev/null | grep -qE "$G56_KEY|$G55_TOKEN" && echo yes || echo no)"
+
+  # --- 56h: the heartbeat path still never reads stdin ---
+  g56_reset
+  G56_D=$(g56_proj h)
+  _g56_in='{"session_id":"stdin-only-id","tool_input":{"command":"curl -H \"Authorization: Bearer leaked_tok_56\" x"}}'
+  G56_OUT=$(printf '%s' "$_g56_in" | GEMINI_PROJECT_DIR="$G56_D" bash "$HOOK_SCRIPT" heartbeat 2>&1)
+  assert_eq "56h: a session id offered on the heartbeat's stdin is never read" "0|no" \
+    "$(g55_quiet)|$(g56_has "$G56_D/.stride/.session-key")"
+  mkfifo "$G56_DIR/fifo"
+  ( sleep 4; : ) > "$G56_DIR/fifo" &
+  _g56_w=$!
+  g56_shell_call "$G56_D" pre
+  _g56_t0=$(g55_now_ms)
+  GEMINI_PROJECT_DIR="$G56_D" bash "$HOOK_SCRIPT" heartbeat < "$G56_DIR/fifo" > /dev/null 2>&1
+  _g56_ms=$(( $(g55_now_ms) - _g56_t0 ))
+  kill "$_g56_w" 2>/dev/null; wait "$_g56_w" 2>/dev/null; rm -f "$G56_DIR/fifo"
+  assert_eq "56h: a stdin that never closes does not hold the signal ($_g56_ms ms)" "yes|1" \
+    "$([ "$_g56_ms" -lt 1500 ] && echo yes || echo no)|$(g55_wait 1)"
+  assert_eq "56h: the session-signal functions sit inside the never-reads-stdin block" "yes" \
+    "$(sed -n '/^# --- (W3252) Heartbeat-only path/,/^if \[ "\$PHASE" = "heartbeat" \]/p' "$HOOK_SCRIPT" \
+      | grep -cE '^(stride_session_key|stride_session_signal_send|stride_session_signal_body)\(\)' | awk '{print ($1==3)?"yes":"no"}')"
+
+  # --- 56i (matrix row 4): a completed task kept for after_goal sends a signal, no stop message ---
+  g56_reset
+  G56_D=$(g55_proj 56-i); g56_shell_call "$G56_D" pre
+  echo 409 > "$G55_ACT.status"; printf '{"error":"claim_released"}' > "$G55_ACT.body"
+  printf '4242:777\n' > "$G56_D/.stride/.heartbeat-completed"
+  g55_stamp "$G56_D" -61
+  g56_run "$G56_D"
+  g56_run "$G56_D" "$HOOK_SCRIPT" heartbeat-post
+  assert_eq "56i: a completed claim gets a signal, not a heartbeat" "/api/agent_sessions/signal=1 " \
+    "$(g55_wait 1 > /dev/null; sleep 0.5; g56_paths)"
+  assert_eq "56i: no stop notice and no stop message" "no|" \
+    "$(g56_has "$G56_D/.stride/.heartbeat-notice")|$G56_OUT"
+  # A failed completion, or one for another task, records nothing.
+  G56_D2=$(g55_proj 56-i2)
+  g56_post_api "$G56_D2" complete '{"error":"validation_failed","errors":{"reviewer_result":["is invalid"]}}'
+  assert_eq "56i: a 422 completion leaves no completed marker" "no" "$(g56_has "$G56_D2/.stride/.heartbeat-completed")"
+  g56_post_api "$G56_D2" complete "$(jq -nc '{data:{id:9999,identifier:"W9999",needs_review:false}}')"
+  assert_eq "56i: a completion for another task leaves no completed marker" "no" \
+    "$(g56_has "$G56_D2/.stride/.heartbeat-completed")"
+  # The completed marker is never written through a symlinked .stride/.
+  G56_I3=$(g55_proj 56-i3); G56_ELSE3="$G55_DIR/else-56i3"; mkdir -p "$G56_ELSE3"
+  rm -rf "$G56_I3/.stride"; ln -s "$G56_ELSE3" "$G56_I3/.stride"
+  g56_post_api "$G56_I3" complete "$(jq -nc '{data:{id:4242,identifier:"W9001",needs_review:false}}')"
+  assert_eq "56i: the completed marker is never written through a symlinked .stride/" "no" \
+    "$(g56_has "$G56_ELSE3/.heartbeat-completed")"
+  G56_BRK3="$G55_DIR/broken-56i3.sh"
+  grep -vF '[ -L "$PROJECT_DIR/.stride" ] && return 0' "$HOOK_SCRIPT" > "$G56_BRK3"
+  rm -f "$G56_ELSE3/.heartbeat-completed"
+  g56_post_api "$G56_I3" complete "$(jq -nc '{data:{id:4242,identifier:"W9001",needs_review:false}}')" "$G56_BRK3"
+  assert_eq "56i: break-it -- without that refusal the marker lands outside the project" "yes" \
+    "$(cmp -s "$G56_BRK3" "$HOOK_SCRIPT" && echo UNCHANGED || g56_has "$G56_ELSE3/.heartbeat-completed")"
+  rm -f "$G56_BRK3"
+  # The next claim brings the task heartbeat back.
+  g56_reset
+  printf "AGENT_NAME='Claude Opus 5.5'\nTASK_ID='4242'\nTASK_CLAIM_ID='778'\n" > "$G56_D/.stride-env-cache"
+  rm -f "$G56_D/.stride/.heartbeat-last"
+  g56_run "$G56_D"
+  assert_eq "56i: a new claim id heartbeats its task again" "/api/tasks/4242/activity=1 " \
+    "$(g55_wait 1 > /dev/null; sleep 0.5; g56_paths)"
+
+  # --- 56j (matrix row 5): where the session key comes from ---
+  g56_reset
+  G56_D=$(g56_proj j)
+  GEMINI_SESSION_ID="$G56_SID" g56_run "$G56_D"
+  assert_eq "56j: with no key file, GEMINI_SESSION_ID is hashed" "$G56_KEY" \
+    "$(g55_wait 1 > /dev/null; g55_last '.body | fromjson | .session_key')"
+  g56_reset; rm -f "$G56_D/.stride/.session-signal-last"
+  CLAUDE_SESSION_ID="$G56_SID" g56_run "$G56_D"
+  assert_eq "56j: CLAUDE_SESSION_ID is the fallback" "$G56_KEY" \
+    "$(g55_wait 1 > /dev/null; g55_last '.body | fromjson | .session_key')"
+  g56_reset; rm -f "$G56_D/.stride/.session-signal-last"
+  GEMINI_SESSION_ID="gem-2" CLAUDE_SESSION_ID="$G56_SID" g56_run "$G56_D"
+  assert_eq "56j: GEMINI_SESSION_ID wins over CLAUDE_SESSION_ID" "$(g56_sha gem-2)" \
+    "$(g55_wait 1 > /dev/null; g55_last '.body | fromjson | .session_key')"
+  g56_reset; rm -f "$G56_D/.stride/.session-signal-last"
+  g56_run "$G56_D"
+  assert_eq "56j: with neither, nothing is sent and nothing stamped" "0|no" \
+    "$(g55_quiet)|$(g56_has "$G56_D/.stride/.session-signal-last")"
+  for _g56_bad in 'has space' 'semi;colon' "$(printf 'x%.0s' $(seq 1 65))"; do
+    g56_shell_call "$G56_D" pre "$_g56_bad"
+    GEMINI_SESSION_ID="$_g56_bad" g56_run "$G56_D"
+    assert_eq "56j: an unsafe or over-long id (${#_g56_bad} chars) gives no key and no signal" "0|no" \
+      "$(g55_quiet)|$(g56_has "$G56_D/.stride/.session-key")"
+  done
+  echo 'not-a-key' > "$G56_D/.stride/.session-key"
+  g56_run "$G56_D"
+  assert_eq "56j: a garbage key file sends nothing" "0" "$(g55_quiet)"
+  jq -nc --arg s "$G56_SID" '{session_id:$s,agent_id:"sub-agent-1",tool_name:"run_shell_command",tool_input:{command:"echo hi"}}' \
+    | GEMINI_PROJECT_DIR="$G56_D" bash "$HOOK_SCRIPT" pre > /dev/null 2>&1
+  assert_eq "56j: a subagent's tool call keeps its parent's key" "$G56_KEY" "$(cat "$G56_D/.stride/.session-key")"
+  GEMINI_SESSION_ID="other-session-2" g56_run "$G56_D"
+  assert_eq "56j: a second session's own GEMINI_SESSION_ID wins over the shared file" \
+    "$(g56_sha other-session-2)" "$(g55_wait 1 > /dev/null; g55_last '.body | fromjson | .session_key')"
+  # Only a Stride project gets a key file; the script is sourced, because the
+  # top-level .stride.md gate would exit before write_session_key runs at all.
+  G56_N="$G56_DIR/not-stride"; rm -rf "$G56_N"; mkdir -p "$G56_N"
+  ( GEMINI_PROJECT_DIR="$G56_N" . "$HOOK_SCRIPT" > /dev/null 2>&1
+    INPUT=$(jq -nc --arg s "$G56_SID" '{session_id:$s}'); HAS_JQ=true; write_session_key ) > /dev/null 2>&1
+  assert_eq "56j: no .stride.md writes no key and leaves no .stride/" "no" "$(g56_has "$G56_N/.stride")"
+  ( GEMINI_PROJECT_DIR="$G56_D" . "$HOOK_SCRIPT" > /dev/null 2>&1
+    rm -f "$PROJECT_DIR/.stride/.session-key"
+    INPUT=$(jq -nc --arg s "$G56_SID" '{session_id:$s}'); HAS_JQ=true; write_session_key ) > /dev/null 2>&1
+  assert_eq "56j: the sourced writer does write in a Stride project" "$G56_KEY" \
+    "$(cat "$G56_D/.stride/.session-key" 2>/dev/null)"
+  G56_L=$(g56_proj j-link); rm -rf "$G56_DIR/elsewhere" "$G56_L/.stride"; mkdir -p "$G56_DIR/elsewhere"
+  ln -s "$G56_DIR/elsewhere" "$G56_L/.stride"
+  g56_shell_call "$G56_L" pre
+  assert_eq "56j: a symlinked .stride/ is never written through" "no" "$(g56_has "$G56_DIR/elsewhere/.session-key")"
+
+  # --- 56k (matrix row 6): the bytes match the PowerShell twin and stride ---
+  if command -v pwsh > /dev/null 2>&1; then
+    g56_reset
+    G56_D=$(g56_proj k); g56_shell_call "$G56_D" pre
+    g56_run "$G56_D"
+    g55_wait 1 > /dev/null
+    rm -f "$G56_D/.stride/.session-signal-last"
+    g56_run "$G56_D" "$SCRIPT_DIR/stride-hook.ps1"
+    assert_eq "56k: the PowerShell twin exits 0" "0" "$G56_RC"
+    assert_eq "56k: both posted" "2" "$(g55_wait 2 80)"
+    _g56_req='[.method, .path, .ctype, .ua, .auth, .hex] | join("|")'
+    assert_eq "56k: method, path, Content-Type, User-Agent, Authorization and body bytes match" \
+      "$(sed -n 1p "$G55_LOG" | jq -r "$_g56_req")" "$(sed -n 2p "$G55_LOG" | jq -r "$_g56_req")"
+    assert_eq "56k: and the body is the expected one" "$G56_BODY" "$(sed -n 2p "$G55_LOG" | jq -r .body)"
+    G56_D2=$(g56_proj k2)
+    g56_shell_call "$G56_D2" pre "$G56_SID" "$SCRIPT_DIR/stride-hook.ps1"
+    jq -nc --arg s "$G56_SID" '{session_id:$s,tool_name:"run_shell_command",tool_input:{command:"echo hi"}}' \
+      | GEMINI_PROJECT_DIR="$G56_D2" pwsh -NoProfile -File "$SCRIPT_DIR/stride-hook.ps1" pre > /dev/null 2>&1
+    assert_eq "56k: the PowerShell shell-tool path writes the same key file" \
+      "$(od -An -tx1 "$G56_D/.stride/.session-key" | tr -d ' \n')" \
+      "$(od -An -tx1 "$G56_D2/.stride/.session-key" 2>/dev/null | tr -d ' \n')"
+  else
+    echo "  SKIP: 56k: pwsh missing -- the twin comparison needs it"
+  fi
+  G56_REF="$SCRIPT_DIR/../../stride/hooks/stride-hook.sh"
+  if [ -f "$G56_REF" ]; then
+    g56_reset
+    G56_D=$(g56_proj k3); g56_shell_call "$G56_D" pre
+    g56_run "$G56_D"; g55_wait 1 > /dev/null
+    rm -f "$G56_D/.stride/.session-signal-last"
+    (CLAUDE_PROJECT_DIR="$G56_D" bash "$G56_REF" heartbeat < /dev/null > /dev/null 2>&1); g55_wait 2 > /dev/null
+    _g56_norm='[.method, .path, .ctype, .ua, .auth, (.body | sub(",\"client\":\\{[^}]*\\}"; ""))] | join("|")'
+    assert_eq "56k: the request matches stride's for the same key (client aside)" \
+      "$(sed -n 2p "$G55_LOG" | jq -r "$_g56_norm")" "$(sed -n 1p "$G55_LOG" | jq -r "$_g56_norm")"
+  else
+    echo "  SKIP: 56k: the stride reference checkout is not beside this repository"
+  fi
+
+  # --- 56l: the docs ---
+  assert_eq "56l: the CHANGELOG's top section names W3264 and stride W3261" "1" \
+    "$(awk '/^## \[/{n++} n == 1' "$SCRIPT_DIR/../CHANGELOG.md" | grep -c 'W3264.*W3261' | awk '{print ($1>0)?1:0}')"
+  assert_contains "56l: the README names the signal route" "/api/agent_sessions/signal" "$(cat "$SCRIPT_DIR/../README.md")"
+  assert_contains "56l: the README says no session id sends nothing" "no session id" "$(cat "$SCRIPT_DIR/../README.md")"
+  assert_contains "56l: SECURITY.md names the key file" ".stride/.session-key" "$(cat "$SCRIPT_DIR/../SECURITY.md")"
+  assert_contains "56l: SECURITY.md says the raw id is never sent" "never the raw session id" "$(cat "$SCRIPT_DIR/../SECURITY.md")"
+
+  # --- 56m: break-it -- each guard, removed, lets the wrong thing through ---
+  # Every sed must change the script (UNCHANGED fails the assertion), and the
+  # broken copy must then show the behaviour the guard exists to stop.
+  G56_BROKEN="$G56_DIR/broken-hook.sh"
+  # 1. Without the completed-pair check, a completed claim heartbeats its task.
+  sed 's/^          \[ "\$_done" = "\$_tid:\$_cid" \] && _claimed=false$/          :/' "$HOOK_SCRIPT" > "$G56_BROKEN"
+  g56_reset
+  G56_D=$(g55_proj 56-m1); g56_shell_call "$G56_D" pre; g55_stamp "$G56_D" -61
+  printf '4242:777\n' > "$G56_D/.stride/.heartbeat-completed"
+  GEMINI_PROJECT_DIR="$G56_D" bash "$G56_BROKEN" heartbeat < /dev/null > /dev/null 2>&1
+  assert_eq "56m: break-it -- without the completed check, a completed claim sends a task heartbeat" \
+    "/api/tasks/4242/activity=1 " "$(cmp -s "$G56_BROKEN" "$HOOK_SCRIPT" && echo UNCHANGED || { g55_wait 1 > /dev/null; sleep 0.5; g56_paths; })"
+  # 2. Without the claim branch, a claimed task sends a session signal.
+  sed 's/^        _claimed=true$/        _claimed=false/' "$HOOK_SCRIPT" > "$G56_BROKEN"
+  g56_reset
+  G56_D=$(g55_proj 56-m2); g56_shell_call "$G56_D" pre; g55_stamp "$G56_D" -61
+  GEMINI_PROJECT_DIR="$G56_D" bash "$G56_BROKEN" heartbeat < /dev/null > /dev/null 2>&1
+  assert_eq "56m: break-it -- without the claim branch, a claimed task sends a signal" \
+    "/api/agent_sessions/signal=1 " "$(cmp -s "$G56_BROKEN" "$HOOK_SCRIPT" && echo UNCHANGED || { g55_wait 1 > /dev/null; sleep 0.5; g56_paths; })"
+  # 3. With the phase passing HOOK_NAME, an inherited name becomes the activity.
+  sed 's/^  stride_heartbeat_main$/  stride_heartbeat_main "${HOOK_NAME:-}"/' "$HOOK_SCRIPT" > "$G56_BROKEN"
+  g56_reset
+  G56_D=$(g56_proj m3); g56_shell_call "$G56_D" pre
+  HOOK_NAME=after_goal GEMINI_PROJECT_DIR="$G56_D" bash "$G56_BROKEN" heartbeat < /dev/null > /dev/null 2>&1
+  assert_eq "56m: break-it -- a phase passing HOOK_NAME names an inherited activity" "after_goal" \
+    "$(cmp -s "$G56_BROKEN" "$HOOK_SCRIPT" && echo UNCHANGED || { g55_wait 1 > /dev/null; g55_last '.body | fromjson | .activity'; })"
+  # 4. Without the section name, after_goal carries no activity.
+  sed 's/stride_heartbeat_main "\$_section" < \/dev\/null/stride_heartbeat_main < \/dev\/null/' "$HOOK_SCRIPT" > "$G56_BROKEN"
+  g56_reset
+  G56_D=$(g55_proj 56-m4); cp "$G55_DIR/proj-56-c2/.stride.md" "$G56_D/.stride.md"
+  g56_sstamp "$G56_D" -10; g55_stamp "$G56_D" -61
+  g56_post_api "$G56_D" complete "$G56_DONE" "$G56_BROKEN"
+  assert_eq "56m: break-it -- without the section name, after_goal's signal names no activity" "false" \
+    "$(cmp -s "$G56_BROKEN" "$HOOK_SCRIPT" && echo UNCHANGED || { g55_wait 1 > /dev/null; g55_last '.body | fromjson | has("activity")'; })"
+  # 5. Sharing the heartbeat stamp delays the first signal after a task.
+  sed 's/^  _sstamp="\$_dir\/\.session-signal-last"$/  _sstamp="$_dir\/.heartbeat-last"/' "$HOOK_SCRIPT" > "$G56_BROKEN"
+  g56_reset
+  G56_D=$(g56_proj m5); g56_shell_call "$G56_D" pre; g55_stamp "$G56_D" -5
+  GEMINI_PROJECT_DIR="$G56_D" bash "$G56_BROKEN" heartbeat < /dev/null > /dev/null 2>&1
+  assert_eq "56m: break-it -- one shared stamp holds back the first signal" "0" \
+    "$(cmp -s "$G56_BROKEN" "$HOOK_SCRIPT" && echo UNCHANGED || g55_quiet)"
+  # 6. Without the due check, a second signal goes out within 60 seconds.
+  sed 's/^  stride_heartbeat_due "\$_sstamp" "\$_now" || return 0$/  :/' "$HOOK_SCRIPT" > "$G56_BROKEN"
+  g56_reset
+  G56_D=$(g56_proj m6); g56_shell_call "$G56_D" pre; g56_sstamp "$G56_D" -61
+  GEMINI_PROJECT_DIR="$G56_D" bash "$G56_BROKEN" heartbeat < /dev/null > /dev/null 2>&1
+  g55_wait 1 > /dev/null
+  GEMINI_PROJECT_DIR="$G56_D" bash "$G56_BROKEN" heartbeat < /dev/null > /dev/null 2>&1
+  assert_eq "56m: break-it -- without the due check, two signals within a minute" "2" \
+    "$(cmp -s "$G56_BROKEN" "$HOOK_SCRIPT" && echo UNCHANGED || g55_wait 2)"
+  # 7. Without the .stride.md guard, a non-Stride directory gets a .stride/.
+  sed 's/^  \[ -f "\$PROJECT_DIR\/\.stride\.md" \] || return 0$/  :/' "$HOOK_SCRIPT" > "$G56_BROKEN"
+  rm -rf "$G56_N"; mkdir -p "$G56_N"
+  ( GEMINI_PROJECT_DIR="$G56_N" . "$G56_BROKEN" > /dev/null 2>&1
+    INPUT=$(jq -nc --arg s "$G56_SID" '{session_id:$s}'); HAS_JQ=true; write_session_key ) > /dev/null 2>&1
+  assert_eq "56m: break-it -- without the .stride.md guard, a non-Stride directory gets a key" "yes" \
+    "$(cmp -s "$G56_BROKEN" "$HOOK_SCRIPT" && echo UNCHANGED || g56_has "$G56_N/.stride/.session-key")"
+  # 8. Without the task-id match, another task's completion writes the marker.
+  sed 's/^  \[ "\$_id" = "\$_tid" \] || return 0$/  :/' "$HOOK_SCRIPT" > "$G56_BROKEN"
+  G56_D2=$(g55_proj 56-m8)
+  g56_post_api "$G56_D2" complete "$(jq -nc '{data:{id:9999,identifier:"W9999",needs_review:false}}')" "$G56_BROKEN"
+  assert_eq "56m: break-it -- without the id match, another task's completion writes the marker" "yes" \
+    "$(cmp -s "$G56_BROKEN" "$HOOK_SCRIPT" && echo UNCHANGED || g56_has "$G56_D2/.stride/.heartbeat-completed")"
+  # 9. Without the logged-once marker check, every 404 is logged.
+  sed 's/^      if \[ ! -f "\$_dir\/\.session-signal-404" \]; then$/      if :; then/' "$HOOK_SCRIPT" > "$G56_BROKEN"
+  g56_reset
+  G56_D=$(g56_proj m9); g56_shell_call "$G56_D" pre
+  echo 404 > "$G56_SIG.status"
+  GEMINI_PROJECT_DIR="$G56_D" bash "$G56_BROKEN" heartbeat < /dev/null > /dev/null 2>&1; g55_wait 1 > /dev/null; sleep 0.3
+  rm -f "$G56_D/.stride/.session-signal-last"
+  GEMINI_PROJECT_DIR="$G56_D" bash "$G56_BROKEN" heartbeat < /dev/null > /dev/null 2>&1; g55_wait 2 > /dev/null; sleep 0.3
+  assert_eq "56m: break-it -- without the marker check, two 404 lines" "2" \
+    "$(cmp -s "$G56_BROKEN" "$HOOK_SCRIPT" && echo UNCHANGED || grep -c 'signal http=404' "$G56_D/.stride/heartbeat.log")"
+  rm -f "$G56_SIG.status"
+  # 10. With the env order swapped, CLAUDE_SESSION_ID wins.
+  sed 's/\${GEMINI_SESSION_ID:-\${CLAUDE_SESSION_ID:-}}/${CLAUDE_SESSION_ID:-${GEMINI_SESSION_ID:-}}/g' "$HOOK_SCRIPT" > "$G56_BROKEN"
+  g56_reset
+  G56_D=$(g56_proj m10)
+  GEMINI_SESSION_ID="gem-2" CLAUDE_SESSION_ID="$G56_SID" GEMINI_PROJECT_DIR="$G56_D" bash "$G56_BROKEN" heartbeat < /dev/null > /dev/null 2>&1
+  assert_eq "56m: break-it -- with the order swapped, CLAUDE_SESSION_ID wins" "$G56_KEY" \
+    "$(cmp -s "$G56_BROKEN" "$HOOK_SCRIPT" && echo UNCHANGED || { g55_wait 1 > /dev/null; g55_last '.body | fromjson | .session_key'; })"
+  # 11. Without the symlink refusal, the key is written through a planted link.
+  sed 's/^  { \[ -L "\$PROJECT_DIR\/\.stride" \] || \[ -L "\$_file" \]; } && return 0$/  :/' "$HOOK_SCRIPT" > "$G56_BROKEN"
+  G56_L=$(g56_proj m11); rm -rf "$G56_DIR/elsewhere2" "$G56_L/.stride"; mkdir -p "$G56_DIR/elsewhere2"
+  ln -s "$G56_DIR/elsewhere2" "$G56_L/.stride"
+  g56_shell_call "$G56_L" pre "$G56_SID" "$G56_BROKEN"
+  assert_eq "56m: break-it -- without the symlink refusal, the key lands outside the project" "yes" \
+    "$(cmp -s "$G56_BROKEN" "$HOOK_SCRIPT" && echo UNCHANGED || g56_has "$G56_DIR/elsewhere2/.session-key")"
+
+  kill "$G56_SRV_PID" 2>/dev/null || :
+  wait "$G56_SRV_PID" 2>/dev/null || :
 fi
 
 # ============================================================

@@ -1,6 +1,6 @@
 # Security Model
 
-This document describes what the **stride-gemini** extension sends over the network for its claim heartbeat, for a reviewer deciding whether to install it. Every claim is backed by the extension's own code: [`hooks/stride-hook.sh`](hooks/stride-hook.sh), its PowerShell twin [`hooks/stride-hook.ps1`](hooks/stride-hook.ps1), and [`hooks/hooks.json`](hooks/hooks.json).
+This document describes what the **stride-gemini** extension sends over the network for its claim heartbeat and its session signal, for a reviewer deciding whether to install it. Every claim is backed by the extension's own code: [`hooks/stride-hook.sh`](hooks/stride-hook.sh), its PowerShell twin [`hooks/stride-hook.ps1`](hooks/stride-hook.ps1), and [`hooks/hooks.json`](hooks/hooks.json).
 
 ## Trust boundary
 
@@ -20,6 +20,16 @@ While a task is claimed, `hooks/stride-hook.sh heartbeat` (on `BeforeTool`, ever
 - **Local files:** `.stride-env-cache` gains `TASK_CLAIM_ID`, written from the claim's own response. Under `.stride/`: `.heartbeat-last` (a timestamp), `.heartbeat-stopped`, `.heartbeat-notice`, `.heartbeat-404`, and `heartbeat.log`, which holds fixed fields only: task id, HTTP status, the client's exit code and a server error code of `[a-z_]{1,40}`. Never the token, a header or a response body.
 - **What reaches the model:** after a 409 with `claim_released`, `claim_expired` or `not_claim_holder`, the next `heartbeat-post` prints one fixed line, `this task is no longer yours - stop and run the next-task step`, as `additionalContext` and `systemMessage`. Nothing from the server's response is ever added to it, and it carries no decision, so it blocks nothing.
 - **Opt-out:** `STRIDE_LIVE_REPORTING` set to `0`, `false`, `off` or `no`, or a `live_reporting: off` line in `.stride.md` outside a code fence, sends nothing.
+
+## The session signal between tasks
+
+While no task is claimed, the same `heartbeat` and `heartbeat-post` phases, and the section runner between a section's commands, post a session signal at most once a minute (W3264, a port of stride W3261). Every rule of the claim heartbeat above that is not about a claim applies unchanged: the hosts, the token, the limits and the opt-out.
+
+- **Request:** `POST /api/agent_sessions/signal` with the same headers and the body `{"session_key":"<64 hex>","agent_name":"<agent>","activity":"after_goal","client":{"plugin":"stride-gemini","version":"<v>"}}`. `session_key` is 64 lowercase hex; `agent_name` follows the heartbeat's rule; `activity` is only ever `after_review` or `after_goal`, and only while that `.stride.md` section runs.
+- **Never sent:** never the raw session id, only its SHA-256. The tool input, hook output, task text, file contents and diffs are never sent either.
+- **Where the key comes from:** the `run_shell_command` hook path reads `session_id`, and only that field, from its hook input (falling back to `GEMINI_SESSION_ID`, then `CLAUDE_SESSION_ID`), and stores only its hash, in `.stride/.session-key`, only in a project with `.stride.md` and never through a symlinked `.stride/`. The heartbeat phases still never read stdin.
+- **Local files under `.stride/`:** `.session-key` (the hash), `.session-signal-last` (a timestamp), `.session-signal-404` (an empty logged-once marker) and `.heartbeat-completed` (the `<task id>:<claim id>` of the last successful completion, never written through a symlinked `.stride/`). `heartbeat.log` gains `signal` lines with the same fixed fields. Never the key, the token, a header or a response body.
+- **What reaches the model:** nothing. A session signal never prints, never writes a stop notice and never stops anything.
 
 ## Other network calls
 

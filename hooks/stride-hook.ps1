@@ -376,45 +376,242 @@ function Send-StrideHeartbeat {
     }
 }
 
-# The foreground half: decide, stamp, spawn the child, return.
-function Invoke-StrideHeartbeat {
-    if (-not (Test-Path -LiteralPath $StrideMd -PathType Leaf)) { return }
-    if (-not (Test-Path -LiteralPath $EnvCache -PathType Leaf)) { return }
-    if (Test-StrideLiveReportingEnvOff) { return }
-    $dir = Join-Path $ProjectDir '.stride'
-    $stamp = Join-Path $dir '.heartbeat-last'
-    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-    if (-not (Test-HeartbeatDue -Stamp $stamp -Now $now)) { return }
-    $c = Read-HeartbeatCache
-    if ($c.TaskId -notmatch '^[0-9]{1,18}\z' -or $c.ClaimId -notmatch '^[0-9]{1,18}\z') { return }
-    $stoppedFile = Join-Path $dir '.heartbeat-stopped'
-    if (Test-Path -LiteralPath $stoppedFile -PathType Leaf) {
-        $stopped = ''
-        try { $stopped = ([IO.File]::ReadAllText($stoppedFile) -split "`n")[0] } catch { }
-        if ($stopped -eq ($c.TaskId + ':' + $c.ClaimId)) { return }
+# (W3261) SHA-256 of a string (UTF-8) as 64 lowercase hex characters.
+function Get-StrideSha256Hex {
+    param([string]$Text)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $sha.ComputeHash((New-Object System.Text.UTF8Encoding($false)).GetBytes($Text))
+    } finally { $sha.Dispose() }
+    return (($bytes | ForEach-Object { '{0:x2}' -f $_ }) -join '')
+}
+
+# (W3261) True when a runtime session id is safe to hash: 1 to 64 characters
+# of [A-Za-z0-9_.:-], the loop-state charset.
+function Test-StrideSessionIdOk {
+    param([string]$Id)
+    return ($Id -cmatch '^[A-Za-z0-9_.:-]{1,64}\z')
+}
+
+# (W3261) The session key: the SHA-256 hex of the runtime session id, never the
+# id itself. GEMINI_SESSION_ID (else CLAUDE_SESSION_ID) wins; else the hash the
+# stdin-reading shell-tool path left in .stride/.session-key. This path never
+# reads the hook input.
+function Get-StrideSessionKey {
+    $key = ''
+    $envId = [string]$env:GEMINI_SESSION_ID
+    if (-not $envId) { $envId = [string]$env:CLAUDE_SESSION_ID }
+    if (Test-StrideSessionIdOk -Id $envId) {
+        $key = Get-StrideSha256Hex -Text $envId
+    } else {
+        $file = Join-Path (Join-Path $ProjectDir '.stride') '.session-key'
+        if (Test-Path -LiteralPath $file -PathType Leaf) {
+            try { $key = ([IO.File]::ReadAllText($file) -split "`n")[0] } catch { $key = '' }
+            if ($key.EndsWith("`r")) { $key = $key.Substring(0, $key.Length - 1) }
+        }
     }
-    if (Test-StrideLiveReportingFileOff) { return }
-    $auth = Read-HeartbeatAuth
-    if (-not $auth.Url -or -not $auth.Token) { return }
-    # Stamp BEFORE sending, and send nothing when the stamp cannot be written.
-    $tmp = Join-Path $dir ('.heartbeat-last.' + [guid]::NewGuid().ToString('N'))
+    if ($key -cmatch '^[0-9a-f]{64}\z') { return $key }
+    return ''
+}
+
+# (W3264, a port of stride W3261) Writes the SHA-256 hex of this session's id
+# to .stride/.session-key, so the heartbeat path (which never reads stdin) can
+# send the session signal. Only session_id is read from the hook input, which
+# also carries the tool input; agent_id is never read, so a subagent keeps its
+# parent's key. GEMINI_SESSION_ID and then CLAUDE_SESSION_ID are fallbacks, in
+# the bash twin's order. Only the hash is stored, only in a Stride project and
+# never through a symlinked .stride/ or key file. Best-effort and silent.
+# Defined here, above the stdin read that calls it: a PowerShell script can
+# only call a function it has already defined.
+function Write-StrideSessionKey {
+    param([string]$InputJson)
+    if (-not (Test-Path -LiteralPath (Join-Path $ProjectDir '.stride.md') -PathType Leaf)) { return }
+    $dir = Join-Path $ProjectDir '.stride'
+    $file = Join-Path $dir '.session-key'
+    foreach ($p in @($dir, $file)) {
+        $item = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+        if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+    }
+    $sid = ''
+    try {
+        $parsed = $InputJson | ConvertFrom-Json
+        if ($parsed -and $parsed.PSObject.Properties.Name -contains 'session_id') { $sid = [string]$parsed.session_id }
+    } catch { $sid = '' }
+    if (-not $sid) { $sid = [string]$env:GEMINI_SESSION_ID }
+    if (-not $sid) { $sid = [string]$env:CLAUDE_SESSION_ID }
+    if (-not (Test-StrideSessionIdOk -Id $sid)) { return }
+    $key = Get-StrideSha256Hex -Text $sid
+    if (Test-Path -LiteralPath $file -PathType Leaf) {
+        $old = ''
+        try { $old = ([IO.File]::ReadAllText($file) -split "`n")[0] } catch { }
+        if ($old -ceq $key) { return }
+    }
+    $tmp = $file + '.' + [guid]::NewGuid().ToString('N')
     try {
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
-        [IO.File]::WriteAllText($tmp, "$now`n")
-        Move-Item -Force -LiteralPath $tmp -Destination $stamp
+        [IO.File]::WriteAllText($tmp, "$key`n")
+        Move-Item -Force -LiteralPath $tmp -Destination $file
     } catch {
         Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
-        return
     }
+}
+
+# (W3261) The session-signal body, built by hand in the bash twin's key order.
+function New-SessionSignalBody {
+    param([string]$Key, [string]$Agent, [string]$Activity, [string]$Version)
+    $b = '{"session_key":"' + $Key + '"'
+    if ($Agent -cmatch '^[A-Za-z0-9 ._:()/+-]{1,255}\z') { $b += ',"agent_name":"' + $Agent + '"' }
+    if ($Activity -ceq 'after_review' -or $Activity -ceq 'after_goal') { $b += ',"activity":"' + $Activity + '"' }
+    if ($Version) { $b += ',"client":{"plugin":"stride-gemini","version":"' + $Version + '"}' }
+    return ($b + '}')
+}
+
+# (W3261) The child half of the session signal. It never writes a stop notice
+# and never stops anything: a session has no claim to lose.
+function Send-StrideSessionSignal {
+    param([string]$Key, [string]$Activity)
+    if ($Key -cnotmatch '^[0-9a-f]{64}\z') { return }
+    if ($Activity -cne 'after_review' -and $Activity -cne 'after_goal') { $Activity = '' }
+    $dir = Join-Path $ProjectDir '.stride'
+    $auth = Read-HeartbeatAuth
+    if (-not $auth.Url -or -not $auth.Token) { return }
+    $cache = Read-HeartbeatCache
+    $body = New-SessionSignalBody -Key $Key -Agent $cache.Agent -Activity $Activity -Version (Get-StridePluginVersion)
+    $code = '000'
+    $text = ''
+    $transport = ''
+    try {
+        $resp = Invoke-WebRequest -Uri ($auth.Url + '/api/agent_sessions/signal') -Method Post `
+            -Headers @{ Authorization = 'Bearer ' + $auth.Token } -ContentType 'application/json' `
+            -Body ([Text.Encoding]::UTF8.GetBytes($body)) -UserAgent $script:StrideHeartbeatUa `
+            -UseBasicParsing -TimeoutSec 2 -MaximumRedirection 0 -ErrorAction Stop
+        $code = ([int]$resp.StatusCode).ToString()
+        $content = $resp.Content
+        if ($content -is [byte[]]) { $content = [Text.Encoding]::UTF8.GetString($content) }
+        $text = [string]$content
+    } catch {
+        $ex = $_.Exception
+        $hasResponse = $false
+        try {
+            if ($ex.PSObject.Properties.Match('Response').Count -gt 0 -and $null -ne $ex.Response) {
+                $code = ([int]$ex.Response.StatusCode).ToString()
+                $hasResponse = $true
+            }
+        } catch { }
+        if ($hasResponse) {
+            try {
+                if ($_.ErrorDetails -and $_.ErrorDetails.Message) {
+                    $text = [string]$_.ErrorDetails.Message
+                } elseif ($ex.Response -is [System.Net.WebResponse]) {
+                    $reader = New-Object System.IO.StreamReader($ex.Response.GetResponseStream())
+                    $text = $reader.ReadToEnd()
+                }
+            } catch { }
+        } else {
+            $msg = [string]$ex.Message
+            $transport = if ($msg -match '(?i)time(d)?[ -]?out|canceled|cancelled') { 'timeout' } else { 'transport' }
+        }
+    }
+    $err = ''
+    if ($text -match '"error"\s*:\s*"([a-z_]{1,40})"') { $err = $Matches[1] }
+    if ($code -match '^2[0-9][0-9]\z') {
+        Remove-Item -Force -LiteralPath (Join-Path $dir '.session-signal-404') -ErrorAction SilentlyContinue
+        if ($text -notmatch '"directive"\s*:\s*null') { Write-HeartbeatLog "signal http=$code directive_ignored" }
+    } elseif ($code -eq '404') {
+        $marker = Join-Path $dir '.session-signal-404'
+        if (-not (Test-Path -LiteralPath $marker)) {
+            # Through a temp file and a rename, so a planted symlink is replaced.
+            try { $null = Write-HeartbeatStamp -Stamp $marker -Value 1 } catch { }
+            $e404 = if ($err) { $err } else { 'not_found' }
+            Write-HeartbeatLog "signal http=404 error=$e404 (logged once)"
+        }
+    } elseif ($transport) {
+        Write-HeartbeatLog "signal http=000 error=$transport"
+    } else {
+        $suffix = if ($err) { " error=$err" } else { '' }
+        Write-HeartbeatLog "signal http=$code$suffix"
+    }
+}
+
+# (W3261) Writes $Value to the stamp file through a temp file and a rename;
+# $false when it cannot, so the caller sends nothing.
+function Write-HeartbeatStamp {
+    param([string]$Stamp, [long]$Value)
+    $dir = Split-Path -Parent $Stamp
+    $tmp = $Stamp + '.' + [guid]::NewGuid().ToString('N')
+    try {
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        [IO.File]::WriteAllText($tmp, "$Value`n")
+        Move-Item -Force -LiteralPath $tmp -Destination $Stamp
+        return $true
+    } catch {
+        Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
+        return $false
+    }
+}
+
+# (W3261) Starts this script again as a detached child running $ChildArgs.
+function Start-HeartbeatChild {
+    param([string[]]$ChildArgs)
+    $dir = Join-Path $ProjectDir '.stride'
     $sp = @{
         FilePath               = (Get-Process -Id $PID).Path
         ArgumentList           = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
-            ('"' + $PSCommandPath + '"'), 'heartbeat-send', $c.TaskId, $c.ClaimId)
+            ('"' + $PSCommandPath + '"')) + $ChildArgs
         RedirectStandardOutput = (Join-Path $dir '.heartbeat-child.out')
         RedirectStandardError  = (Join-Path $dir '.heartbeat-child.err')
     }
     if ($env:OS -eq 'Windows_NT') { $sp.WindowStyle = 'Hidden' }
     Start-Process @sp | Out-Null
+}
+
+# The foreground half: decide, stamp, spawn the child, return. -Activity, the
+# hook section running now, is passed only by the between-commands call; the
+# `heartbeat` phases pass none, so an inherited HOOK_NAME never names one.
+function Invoke-StrideHeartbeat {
+    param([string]$Activity = '')
+    if (-not (Test-Path -LiteralPath $StrideMd -PathType Leaf)) { return }
+    if (Test-StrideLiveReportingEnvOff) { return }
+    $dir = Join-Path $ProjectDir '.stride'
+    $stamp = Join-Path $dir '.heartbeat-last'
+    $sstamp = Join-Path $dir '.session-signal-last'
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    if (-not (Test-HeartbeatDue -Stamp $stamp -Now $now) -and -not (Test-HeartbeatDue -Stamp $sstamp -Now $now)) { return }
+    $c = Read-HeartbeatCache
+    # (W3261) The no-claim rule, as in the bash twin.
+    $claimed = ($c.TaskId -match '^[0-9]{1,18}\z' -and $c.ClaimId -match '^[0-9]{1,18}\z')
+    if ($claimed) {
+        $pair = $c.TaskId + ':' + $c.ClaimId
+        foreach ($f in @('.heartbeat-stopped', '.heartbeat-completed')) {
+            $pf = Join-Path $dir $f
+            if (Test-Path -LiteralPath $pf -PathType Leaf) {
+                $seen = ''
+                try { $seen = ([IO.File]::ReadAllText($pf) -split "`n")[0] } catch { }
+                if ($seen -eq $pair) { $claimed = $false }
+            }
+        }
+    }
+    if ($claimed) {
+        if (-not (Test-HeartbeatDue -Stamp $stamp -Now $now)) { return }
+        if (Test-StrideLiveReportingFileOff) { return }
+        $auth = Read-HeartbeatAuth
+        if (-not $auth.Url -or -not $auth.Token) { return }
+        # Stamp BEFORE sending, and send nothing when the stamp cannot be written.
+        if (-not (Write-HeartbeatStamp -Stamp $stamp -Value $now)) { return }
+        Start-HeartbeatChild -ChildArgs @('heartbeat-send', $c.TaskId, $c.ClaimId)
+        return
+    }
+    # (W3261) No claim: the session signal, at most once a minute.
+    if (-not (Test-HeartbeatDue -Stamp $sstamp -Now $now)) { return }
+    if (Test-StrideLiveReportingFileOff) { return }
+    $auth = Read-HeartbeatAuth
+    if (-not $auth.Url -or -not $auth.Token) { return }
+    $key = Get-StrideSessionKey
+    if (-not $key) { return }
+    $act = 'none'
+    if ($Activity -ceq 'after_review' -or $Activity -ceq 'after_goal') { $act = $Activity }
+    if (-not (Write-HeartbeatStamp -Stamp $sstamp -Value $now)) { return }
+    Start-HeartbeatChild -ChildArgs @('session-signal-send', $key, $act)
 }
 
 # (W3189) PostToolUse runs `heartbeat-post`, the only phase that delivers a
@@ -426,6 +623,12 @@ if ($Phase -eq 'heartbeat-post') {
 }
 if ($Phase -eq 'heartbeat') {
     try { Invoke-StrideHeartbeat } catch { }
+    exit 0
+}
+if ($Phase -eq 'session-signal-send') {
+    $ssKey = if ($args.Count -gt 1) { [string]$args[1] } else { '' }
+    $ssAct = if ($args.Count -gt 2) { [string]$args[2] } else { '' }
+    try { Send-StrideSessionSignal -Key $ssKey -Activity $ssAct } catch { }
     exit 0
 }
 if ($Phase -eq 'heartbeat-send') {
@@ -472,6 +675,9 @@ try {
 }
 
 if (-not $Command) { exit 0 }
+
+# (W3264) Before either phase's guard, so both pre and post refresh the key.
+try { Write-StrideSessionKey -InputJson $RawInput } catch { }
 
 # =========================================================================
 # The stdout-preservation guard (W2183) — Windows half
@@ -2542,7 +2748,7 @@ function Invoke-StrideSection {
         # first - heartbeat when one is due by the 60-second rule, as the bash
         # twin's run_stride_section does. It never reads stdin or prints, and
         # never changes the section's output or exit code.
-        if ($secCmdIndex -gt 0) { try { $null = Invoke-StrideHeartbeat } catch { } }
+        if ($secCmdIndex -gt 0) { try { $null = Invoke-StrideHeartbeat -Activity $Section } catch { } }
         $secStdoutFile = [System.IO.Path]::GetTempFileName()
         $secStderrFile = [System.IO.Path]::GetTempFileName()
 
@@ -2952,6 +3158,33 @@ function Write-LoopState {
     }
 }
 
+# (W3264, a port of stride W3261) Records the env cache's task:claim pair in
+# .stride/.heartbeat-completed once a completion has succeeded, and only when
+# its data.id is the cache's TASK_ID, so the cache kept for after_goal sends a
+# session signal rather than a task heartbeat whose 409 would print the stop
+# message. The next claim writes a new claim id, so the marker stops matching.
+function Write-CompletedClaim {
+    param($Payload)
+    $c = Read-HeartbeatCache
+    if ($c.TaskId -notmatch '^[0-9]{1,18}\z' -or $c.ClaimId -notmatch '^[0-9]{1,18}\z') { return }
+    $id = ''
+    try { $id = [string]$Payload.data.id } catch { $id = '' }
+    if ($id -cne $c.TaskId) { return }
+    $dir = Join-Path $ProjectDir '.stride'
+    $file = Join-Path $dir '.heartbeat-completed'
+    # Never through a symlinked .stride/ (the key writer's rule).
+    $dItem = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
+    if ($dItem -and ($dItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+    $tmp = $file + '.' + [guid]::NewGuid().ToString('N')
+    try {
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        [IO.File]::WriteAllText($tmp, ($c.TaskId + ':' + $c.ClaimId + "`n"))
+        Move-Item -Force -LiteralPath $tmp -Destination $file
+    } catch {
+        Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
+    }
+}
+
 # Self-gates on before_review - the hook that fires AFTER a /complete succeeds.
 # Never writes to stdout: Gemini CLI parses this script's stdout as one JSON
 # document, so every diagnostic goes to stderr.
@@ -2990,6 +3223,10 @@ function Write-LoopStateForCompletion {
         }
         return
     }
+
+    # (W3264) A successful completion: the cache's claim is no longer held, so
+    # the heartbeat sends the session signal during after_goal, not a 409.
+    try { Write-CompletedClaim -Payload $ResponsePayload } catch { }
 
     $identRaw = $ResponsePayload.data.identifier
     if ($identRaw -is [datetime]) {

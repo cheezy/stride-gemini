@@ -21,6 +21,12 @@ Why accepted rather than backfilled:
 
 The audit also found **zero** GitHub releases without a matching tag, so the record is incomplete in only this one direction.
 
+## [1.59.0] - 2026-12-17
+
+### Added
+
+- **The session signal between tasks** (W3264, a port of stride W3261). While no task is claimed, the heartbeat path (the `heartbeat` and `heartbeat-post` phases, and the section runner between a section's commands) posts `POST /api/agent_sessions/signal` at most once a minute, with stride's compact fixed-order body `{"session_key":"<64 hex>","agent_name":"<agent>","activity":"after_goal","client":{"plugin":"stride-gemini","version":"<v>"}}`, so the board shows the session as Between tasks instead of Idle while it runs `after_review` or `after_goal` or looks for its next task. `session_key` is the SHA-256 of Gemini's session id: the `run_shell_command` hook path reads only `session_id` from its input (else `GEMINI_SESSION_ID`, else `CLAUDE_SESSION_ID`) and writes the hash to `.stride/.session-key`, only in a project with `.stride.md` and never through a symlinked `.stride/`; the heartbeat path prefers `GEMINI_SESSION_ID`, then `CLAUDE_SESSION_ID`, then that file, and still never reads stdin. The raw id is never sent or stored, and with no id nothing is sent. `activity` names the running `after_review` or `after_goal` section, passed in-process by `run_stride_section` and `Invoke-StrideSection`, never from an inherited `HOOK_NAME`. A claim is held only while the cache's `TASK_ID:TASK_CLAIM_ID` pair is in neither `.stride/.heartbeat-stopped` nor the new `.stride/.heartbeat-completed`, which a successful completion for the cached task writes, so a completion kept for `after_goal` sends a signal and never the stop message. The signal has its own stamp (`.stride/.session-signal-last`), the 2-second never-fatal background post, `signal` lines in `.stride/heartbeat.log`, a 404 logged once, and the heartbeat's opt-outs. `hooks/hooks.json` does not change. The bash heartbeat block is again stride's verbatim but for the manifest path, the extension name and the session-id source, and test 55m checks it against stride 1.96.0. README and SECURITY.md document it. Test Group 56 (bash) and Group 27 (PowerShell) cover it against the stand-in server, with twin parity, a request match against `../stride`, and a break-it for each guard.
+
 ## [1.58.0] - 2026-12-16
 
 ### Added

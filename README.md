@@ -353,6 +353,23 @@ What this runtime cannot promise, as the porting guide asks a port to say:
 - **`AfterTool` may not fire for a tool call that fails**, so a pending stop message waits for the next tool call that succeeds.
 - **No claim id, no heartbeat.** The claim id is read only from a claim response the hook can parse (the same shapes it reads `TASK_ID` from). A claim whose response it cannot parse writes no `TASK_CLAIM_ID`, and then only the between-command and tool-call heartbeats of a later claim can go out.
 
+### The session signal between tasks
+
+Between tasks no claim is held, so no heartbeat goes out, and the board could only show the session as Idle while it runs `after_review` or `after_goal`, or looks for its next task. So while no task is claimed, the same heartbeat path posts a session signal instead (W3264, a port of stride W3261). The board shows the session as **Between tasks**, counted as working, while its last signal is within the board's Silent threshold.
+
+- **When.** The same `heartbeat` and `heartbeat-post` registrations, and the section runner between a section's commands, at most once a minute. `.stride/.session-signal-last` holds the time of the last signal, separate from `.stride/.heartbeat-last`, so a claim's last heartbeat never delays the first signal after the task completes. `hooks/hooks.json` does not change.
+- **What.** `POST /api/agent_sessions/signal` with the body `{"session_key":"<64 hex>","agent_name":"<agent>","activity":"after_goal","client":{"plugin":"stride-gemini","version":"<v>"}}`, in that key order. `agent_name` comes from `.stride-env-cache` when it names one (this extension normally does not, so it is usually left out). `activity` is sent only while a `## after_review` or `## after_goal` section is running, and names it; an inherited `HOOK_NAME` never names one.
+- **The session key.** The SHA-256, as lowercase hex, of Gemini's session id. The `run_shell_command` hook path, which already reads the hook input, reads `session_id` and nothing else from it (else `GEMINI_SESSION_ID`, else `CLAUDE_SESSION_ID`), hashes it, and writes the hash to `.stride/.session-key`, only in a project that has `.stride.md` and never through a symlinked `.stride/`. The heartbeat path takes the key from `GEMINI_SESSION_ID` (else `CLAUDE_SESSION_ID`) when one is set, else from that file. An id is hashed only when it is 1 to 64 characters of `A-Z a-z 0-9 _ . : -`. The raw id is never sent and never written to disk.
+- **No claim.** A claim is held only while `.stride-env-cache` names a numeric `TASK_ID` and `TASK_CLAIM_ID` that neither `.stride/.heartbeat-stopped` nor `.stride/.heartbeat-completed` holds. A successful completion for the cached task writes that pair to `.stride/.heartbeat-completed`, so the cache kept for `after_goal` sends a session signal rather than a task heartbeat whose 409 would print the stop message. A failed completion writes nothing, and the next claim's new claim id stops the marker matching.
+- **Never in the way.** The same 2-second background post, always exit 0, and nothing printed: a session has no claim to lose, so a signal never writes a stop notice. Failures go to `.stride/heartbeat.log` as `signal http=<status> curl_exit=<n> error=<code>`. A 404 (an older server with no signal route) is logged once.
+- **Opting out.** The heartbeat's opt-outs turn the session signal off too: `STRIDE_LIVE_REPORTING` set to `0`, `false`, `off` or `no`, or a `live_reporting: off` line in `.stride.md`. No `.stride_auth.md`, or a plain `http` URL off loopback, sends nothing.
+
+What this runtime cannot promise:
+
+- **No session id, no signal.** If Gemini gives the shell hook no `session_id` and neither environment variable is set, there is no session id and so no key: nothing is sent and nothing is stamped. Gemini documents `session_id` on every hook's input; whether it also exports `GEMINI_SESSION_ID` to hook processes is not verified here.
+- **Subagents.** Only `session_id` is read, never `agent_id`, so a subagent whose hook input carries its parent's `session_id` keeps the parent's key. Whether Gemini's subagents pass the parent's id is not verified here.
+- **Two sessions in one project directory** share `.stride/.session-key`, so the last shell call's key wins, unless `GEMINI_SESSION_ID` is set in each session's environment.
+
 ### Environment Variable Caching
 
 After a successful task claim, hook scripts extract task metadata (TASK_ID, TASK_IDENTIFIER, TASK_TITLE, etc.) from the API response and cache them to `.stride-env-cache`. Subsequent hooks can reference these variables in `.stride.md` commands (e.g., `$TASK_IDENTIFIER`). The cache is cleaned up after the `after_review` hook.

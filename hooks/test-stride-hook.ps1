@@ -4724,6 +4724,9 @@ if ($g25Fn) {
 # scripts against one server; 26a pins the same expected body here.
 Write-Host ""
 Write-Host "=== Test Group 26: W3252 heartbeat while a task is claimed, and the 409 stop message ==="
+# (W3264) An inherited session id would now send a session signal from the
+# no-claim cases below and change their counts.
+Remove-Item Env:\GEMINI_SESSION_ID, Env:\CLAUDE_SESSION_ID -ErrorAction SilentlyContinue
 
 $g26Dir = Join-Path $TmpDir 'w3252'
 New-Item -ItemType Directory -Force -Path $g26Dir | Out-Null
@@ -5065,6 +5068,9 @@ $g26R = Invoke-G26 $g26D -Phase 'heartbeat-post'
 Assert-Eq "26q: the next tool call gets the stop message" "$g26StopJson`n" $g26R.Stdout
 
 # 26r (row 1): a short hook sends no extra heartbeat.
+# (W3264) 26q's last call found its claim stopped, so it sent a session signal
+# in the background; let it land before the count starts.
+$null = Get-G26Quiet
 Reset-G26
 $g26D = New-G26Project 'r'; Set-G26Stamp $g26D -10
 $g26R = Invoke-G26ClaimPost $g26D @('echo one', 'echo two', 'echo three')
@@ -5081,6 +5087,290 @@ $null = Wait-G26File (Join-Path $g26D '.stride/.heartbeat-notice')
 Assert-Eq "26s: the notice holds the task:claim pair and the code" "4242:777 claim_expired`n" ([IO.File]::ReadAllText((Join-Path $g26D '.stride/.heartbeat-notice')))
 $g26R = Invoke-G26 $g26D -Phase 'heartbeat-post'
 Assert-Eq "26s: the stop message is the bash twin's bytes, LF only" "False|$g26StopJson`n" "$($g26R.Stdout.Contains([string][char]13))|$($g26R.Stdout)"
+Reset-G26
+
+# ============================================================
+# Test Group 27: W3264 -- the session signal between tasks
+# (a port of stride W3261; mirrors stride's PowerShell Group 53)
+# ============================================================
+# Mirror of test-stride-hook.sh Test Group 56 (its PowerShell half), against
+# Group 26's HttpListener stand-in, before Group 26 stops it. The byte-for-byte comparison with the bash
+# twin is bash 56k, which drives both scripts against one server; 27a pins the
+# same expected body here.
+Write-Host ""
+Write-Host "=== Test Group 27: W3264 session signal between tasks ==="
+
+Remove-Item Env:\GEMINI_SESSION_ID, Env:\CLAUDE_SESSION_ID, Env:\HOOK_NAME -ErrorAction SilentlyContinue
+$g27Dir = Join-Path $TmpDir 'w3264'
+New-Item -ItemType Directory -Force -Path $g27Dir | Out-Null
+Set-Content -LiteralPath $g26Ctl -Value '202 0' -NoNewline
+$g27Sid = 'sess-27-0b7c'
+function Get-G27Sha {
+    param([string]$Text)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $b = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text)) } finally { $sha.Dispose() }
+    return (($b | ForEach-Object { '{0:x2}' -f $_ }) -join '')
+}
+$g27Key = Get-G27Sha $g27Sid
+$g27Client = '"client":{"plugin":"stride-gemini","version":"' + $g26Ver + '"}'
+$g27Body = '{"session_key":"' + $g27Key + '",' + $g27Client + '}'
+function New-G27Project {
+    param([string]$Name)
+    $d = New-G26Project "27-$Name"
+    Remove-Item -Force (Join-Path $d '.stride-env-cache')
+    return $d
+}
+function Set-G27SStamp {
+    param([string]$Dir, [long]$Offset)
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    [IO.File]::WriteAllText((Join-Path $Dir '.stride/.session-signal-last'), "$($now + $Offset)`n")
+}
+function Invoke-G27Shell {
+    param([string]$Dir, [string]$Sid = $g27Sid, [string]$Phase = 'pre')
+    $in = @{ session_id = $Sid; tool_name = 'run_shell_command'; tool_input = @{ command = 'echo hi' } } | ConvertTo-Json -Compress
+    return (Invoke-HookScript -InputJson $in -Phase $Phase -ProjectDir $Dir)
+}
+function Invoke-G27Api {
+    param([string]$Dir, [string]$Endpoint, [string]$Resp)
+    $in = @{ session_id = $g27Sid; tool_name = 'run_shell_command'; tool_input = @{ command = "curl -sS -X PATCH $g26Api/api/tasks/4242/$Endpoint -d @p.json" }; tool_response = @{ stdout = $Resp } } | ConvertTo-Json -Compress -Depth 5
+    return (Invoke-HookScript -InputJson $in -Phase 'post' -ProjectDir $Dir)
+}
+function Get-G27Paths { if (Test-Path -LiteralPath $g26Log) { ((@(Get-Content -LiteralPath $g26Log) | ForEach-Object { ($_ | ConvertFrom-Json).path }) | Group-Object | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ' ' } else { '' } }
+# Runs only the key writer, defined from the script's own AST, so the
+# .stride.md guard (which the script's top-level gate otherwise shadows) is
+# exercised directly. $Script lets a break-it run a broken copy.
+function Invoke-G27KeyWriter {
+    param([string]$Dir, [string]$Script = $HookScript)
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($Script, [ref]$null, [ref]$null)
+    $defs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $n.Name -in @('Get-StrideSha256Hex', 'Test-StrideSessionIdOk', 'Write-StrideSessionKey') }, $true) |
+        ForEach-Object { $_.Extent.Text }
+    $f = Join-Path $g27Dir ('kw-' + [guid]::NewGuid().ToString('N') + '.ps1')
+    $json = (@{ session_id = $g27Sid } | ConvertTo-Json -Compress).Replace("'", "''")
+    [IO.File]::WriteAllText($f, "`$ProjectDir = '$($Dir.Replace("'", "''"))'`n" + ($defs -join "`n") + "`nWrite-StrideSessionKey -InputJson '$json'`n")
+    & pwsh -NoProfile -File $f *> $null
+    Remove-Item -Force $f -ErrorAction SilentlyContinue
+}
+
+# 27a (row 0): a signal once a minute with no claim, with the bash twin's body.
+Reset-G26
+$g27D = New-G27Project 'a'
+$null = Invoke-G27Shell $g27D
+Assert-Eq "27a: the shell-tool path leaves the SHA-256 of the session id" $g27Key ([string](Get-Content -Raw -LiteralPath (Join-Path $g27D '.stride/.session-key') -ErrorAction SilentlyContinue)).Trim()
+Assert-Eq "27a: and the shell call itself sends nothing" '0' ([string](Get-G26Quiet))
+$g27R = Invoke-G26 $g27D
+Assert-Eq "27a: the hook exits 0 and prints nothing" '0|' "$($g27R.ExitCode)|$($g27R.Stdout)"
+Assert-Eq "27a: exactly one POST" '1' ([string](Wait-G26 1))
+$g27L = Get-G26Last
+Assert-Eq "27a: POST to /api/agent_sessions/signal" 'POST /api/agent_sessions/signal' "$($g27L.method) $($g27L.path)"
+Assert-Eq "27a: the body is the bash twin's, byte for byte" $g27Body $g27L.body
+Assert-Eq "27a: the token, JSON and the curl-like agent" "Bearer $g26Token|application/json|curl/8.0 (stride-heartbeat)" "$($g27L.auth)|$($g27L.ctype)|$($g27L.ua)"
+Assert-Eq "27a: no task heartbeat stamp is written" 'False' ([string](Test-Path (Join-Path $g27D '.stride/.heartbeat-last')))
+$null = Invoke-G26 $g27D
+Assert-Eq "27a: nothing more within 60 seconds" '1' ([string](Get-G26Quiet))
+Set-G27SStamp $g27D -61
+$null = Invoke-G26 $g27D -Phase 'heartbeat-post'
+Assert-Eq "27a: over 60 seconds sends again" '2' ([string](Wait-G26 2))
+Assert-Eq "27a: the raw session id is never sent" 'False' ([string]((Get-Content -Raw $g26Log).Contains($g27Sid)))
+$g27All = (Get-ChildItem -Force -File -LiteralPath (Join-Path $g27D '.stride') | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join ''
+Assert-Eq "27a: nor stored under .stride/" 'False' ([string]$g27All.Contains($g27Sid))
+
+# 27b (row 1): a claim held sends only the task heartbeat.
+Reset-G26
+$g27D = New-G26Project '27-b'; $null = Invoke-G27Shell $g27D; Set-G26Stamp $g27D -61
+$null = Invoke-G26 $g27D
+$null = Wait-G26 1; Start-Sleep -Milliseconds 800
+Assert-Eq "27b: a claimed task gets its heartbeat and no signal" '/api/tasks/4242/activity=1' (Get-G27Paths)
+Assert-Eq "27b: with the body it always had" $g26Body (Get-G26Last).body
+
+# 27c: the activity names the section running now, never an inherited HOOK_NAME.
+Reset-G26
+$g27D = New-G27Project 'c'; $null = Invoke-G27Shell $g27D
+$env:HOOK_NAME = 'after_goal'
+$null = Invoke-G26 $g27D
+Remove-Item Env:\HOOK_NAME -ErrorAction SilentlyContinue
+$null = Wait-G26 1
+Assert-Eq "27c: an inherited HOOK_NAME never names an activity" 'False' ([string]((Get-G26Last).body.Contains('activity')))
+Reset-G26
+$g27D = New-G26Project '27-c2'
+$g27Md = "## before_review`n`n``````bash`ntrue`n```````n`n## after_goal`n`n``````bash`n" +
+    'printf ''%s\n'' $(( $(date +%s) - 61 )) > "$GEMINI_PROJECT_DIR/.stride/.session-signal-last"' +
+    "`ntrue`n```````n"
+[IO.File]::WriteAllText((Join-Path $g27D '.stride.md'), $g27Md)
+Set-G27SStamp $g27D -10; Set-G26Stamp $g27D -61
+$g27Done = '{"data":{"id":4242,"identifier":"W9001","needs_review":false,"parent_id":11},"hooks":[{"name":"after_doing"},{"name":"before_review"},{"name":"after_goal","env":{"GOAL_ID":"11"}}]}'
+$null = Invoke-G27Api $g27D 'complete' $g27Done
+Assert-Eq "27c: the completion records its claim as completed" '4242:777' ([string](Get-Content -Raw -LiteralPath (Join-Path $g27D '.stride/.heartbeat-completed') -ErrorAction SilentlyContinue)).Trim()
+$null = Wait-G26 1; Start-Sleep -Milliseconds 800
+Assert-Eq "27c: after_goal sends a signal and no task heartbeat" '/api/agent_sessions/signal=1' (Get-G27Paths)
+Assert-Eq "27c: with the after_goal activity" ('{"session_key":"' + $g27Key + '","agent_name":"Claude Opus 5.5","activity":"after_goal",' + $g27Client + '}') (Get-G26Last).body
+Reset-G26
+[IO.File]::WriteAllText((Join-Path $g27D '.stride.md'), $g27Md.Replace('## after_goal', '## after_review'))
+Set-G26Stamp $g27D -61
+$g27In = @{ session_id = $g27Sid; tool_name = 'run_shell_command'; tool_input = @{ command = "curl -sS -X PATCH $g26Api/api/tasks/4242/mark_reviewed | tee r.json" }; tool_response = @{ stdout = '{"data":{"id":4242,"identifier":"W9001"},"hooks":[{"name":"after_review"}]}' } } | ConvertTo-Json -Compress -Depth 5
+$null = Invoke-HookScript -InputJson $g27In -Phase 'post' -ProjectDir $g27D
+$null = Wait-G26 1; Start-Sleep -Milliseconds 800
+Assert-Eq "27c: a mark_reviewed after_review section names after_review" '/api/agent_sessions/signal=1 after_review' "$(Get-G27Paths) $(((Get-G26Last).body | ConvertFrom-Json).activity)"
+
+# 27d (row 3): each opt-out sends nothing and stamps nothing.
+Reset-G26
+$g27D = New-G27Project 'd'; $null = Invoke-G27Shell $g27D
+$env:STRIDE_LIVE_REPORTING = 'off'
+$null = Invoke-G26 $g27D
+Remove-Item Env:\STRIDE_LIVE_REPORTING -ErrorAction SilentlyContinue
+Assert-Eq "27d: STRIDE_LIVE_REPORTING=off sends nothing and stamps nothing" '0|False' "$(Get-G26Quiet)|$(Test-Path (Join-Path $g27D '.stride/.session-signal-last'))"
+[IO.File]::WriteAllText((Join-Path $g27D '.stride.md'), "live_reporting: off`n`n## before_doing`n``````bash`n```````n")
+$null = Invoke-G26 $g27D
+Assert-Eq "27d: a live_reporting: off line sends nothing" '0|False' "$(Get-G26Quiet)|$(Test-Path (Join-Path $g27D '.stride/.session-signal-last'))"
+$g27D = New-G27Project 'd2'; $null = Invoke-G27Shell $g27D
+Remove-Item -Force (Join-Path $g27D '.stride_auth.md')
+$null = Invoke-G26 $g27D
+Assert-Eq "27d: no .stride_auth.md sends nothing" '0' ([string](Get-G26Quiet))
+$g27D = New-G27Project 'd3'; $null = Invoke-G27Shell $g27D
+[IO.File]::WriteAllText((Join-Path $g27D '.stride_auth.md'), "- **API URL:** ``http://stride.invalid:$g26Port```n- **API Token:** ``$g26Token```n")
+$null = Invoke-G26 $g27D
+Assert-Eq "27d: a plain http URL off loopback sends nothing" '0' ([string](Get-G26Quiet))
+
+# 27e (row 2): a hanging server never slows the tool call.
+Reset-G26 '202 6'
+$g27D = New-G27Project 'e'; $null = Invoke-G27Shell $g27D
+$g27R = Invoke-G26 $g27D
+Assert-Eq "27e: exit 0 and back before the server answers ($($g27R.Ms) ms)" '0|True' "$($g27R.ExitCode)|$($g27R.Ms -lt 5000)"
+$g27Hb = Join-Path $g27D '.stride/heartbeat.log'
+for ($i = 0; $i -lt 80 -and -not ((Test-Path $g27Hb) -and ((Get-Content -Raw $g27Hb) -match 'signal http=000')); $i++) { Start-Sleep -Milliseconds 100 }
+Assert-Contains "27e: the timeout is logged as a signal line" 'signal http=000 error=timeout' ([string](Get-Content -Raw $g27Hb -ErrorAction SilentlyContinue))
+Start-Sleep -Seconds 5
+
+# 27f (row 2): a 404 is logged once; a 429 is logged and never fatal.
+Reset-G26 '404 0'
+$g27D = New-G27Project 'f'; $null = Invoke-G27Shell $g27D
+$null = Invoke-G26 $g27D; $null = Wait-G26 1; Start-Sleep -Milliseconds 800
+Remove-Item -Force (Join-Path $g27D '.stride/.session-signal-last')
+$null = Invoke-G26 $g27D; $null = Wait-G26 2; Start-Sleep -Milliseconds 800
+Assert-Eq "27f: two signals, one 404 line" '2|1' "$(Get-G26Count)|$(@(Select-String -LiteralPath (Join-Path $g27D '.stride/heartbeat.log') -SimpleMatch 'signal http=404').Count)"
+Reset-G26 '429 0'
+$g27D = New-G27Project 'f2'; $null = Invoke-G27Shell $g27D
+$g27R = Invoke-G26 $g27D
+$g27Hb = Join-Path $g27D '.stride/heartbeat.log'
+for ($i = 0; $i -lt 60 -and -not (Test-Path $g27Hb); $i++) { Start-Sleep -Milliseconds 100 }
+Assert-Eq "27f: a 429 exits 0 and prints nothing" '0|' "$($g27R.ExitCode)|$($g27R.Stdout)"
+Assert-Contains "27f: and is logged" 'signal http=429' ([string](Get-Content -Raw $g27Hb -ErrorAction SilentlyContinue))
+foreach ($g27S in @('401', '403')) {
+    Reset-G26 "$g27S 0"
+    $g27D = New-G27Project "f-$g27S"; $null = Invoke-G27Shell $g27D
+    $g27R = Invoke-G26 $g27D
+    $g27Hb = Join-Path $g27D '.stride/heartbeat.log'
+    for ($i = 0; $i -lt 60 -and -not ((Test-Path $g27Hb) -and ((Get-Content -Raw $g27Hb) -match "http=$g27S")); $i++) { Start-Sleep -Milliseconds 100 }
+    Assert-Eq "27f: a $g27S exits 0 and prints nothing" '0|' "$($g27R.ExitCode)|$($g27R.Stdout)"
+    Assert-Contains "27f: and is logged as a signal line" "signal http=$g27S" ([string](Get-Content -Raw $g27Hb -ErrorAction SilentlyContinue))
+}
+
+# 27h (row 5): the heartbeat path still never reads stdin.
+Reset-G26
+$g27D = New-G27Project 'h'
+$null = Invoke-HookScript -InputJson '{"session_id":"stdin-only-id","tool_input":{"command":"x"}}' -Phase 'heartbeat' -ProjectDir $g27D
+Assert-Eq "27h: a session id offered on the heartbeat's stdin is never read" '0|False' "$(Get-G26Quiet)|$(Test-Path (Join-Path $g27D '.stride/.session-key'))"
+$g27Lines = Get-Content -LiteralPath $HookScript
+$g27Disp = ($g27Lines | Select-String -SimpleMatch "if (`$Phase -eq 'session-signal-send') {" | Select-Object -First 1).LineNumber
+$g27Read = ($g27Lines | Select-String -SimpleMatch '[Console]::OpenStandardInput()' | Select-Object -First 1).LineNumber
+Assert-Eq "27h: the session-signal dispatch sits above the only stdin read" 'True' ([string]($g27Disp -gt 0 -and $g27Disp -lt $g27Read))
+
+# 27i (row 4): a completed task kept for after_goal sends a signal, never the stop message.
+Reset-G26 '409 0 claim_released'
+$g27D = New-G26Project '27-i'; $null = Invoke-G27Shell $g27D
+[IO.File]::WriteAllText((Join-Path $g27D '.stride/.heartbeat-completed'), "4242:777`n")
+Set-G26Stamp $g27D -61
+$null = Invoke-G26 $g27D
+$g27R = Invoke-G26 $g27D -Phase 'heartbeat-post'
+$null = Wait-G26 1; Start-Sleep -Milliseconds 800
+Assert-Eq "27i: a completed claim gets a signal, not a heartbeat" '/api/agent_sessions/signal=1' (Get-G27Paths)
+Assert-Eq "27i: no stop notice and no stop message" 'False|' "$(Test-Path (Join-Path $g27D '.stride/.heartbeat-notice'))|$($g27R.Stdout)"
+$g27D2 = New-G26Project '27-i2'
+$null = Invoke-G27Api $g27D2 'complete' '{"error":"validation_failed"}'
+$null = Invoke-G27Api $g27D2 'complete' '{"data":{"id":9999,"identifier":"W9999","needs_review":false}}'
+Assert-Eq "27i: a 422 or another task's completion leaves no marker" 'False' ([string](Test-Path (Join-Path $g27D2 '.stride/.heartbeat-completed')))
+$g27Else3 = Join-Path $g27Dir 'elsewhere3'; New-Item -ItemType Directory -Force -Path $g27Else3 | Out-Null
+$g27D3 = New-G26Project '27-i3'; Remove-Item -Recurse -Force (Join-Path $g27D3 '.stride')
+New-Item -ItemType SymbolicLink -Path (Join-Path $g27D3 '.stride') -Target $g27Else3 | Out-Null
+$null = Invoke-G27Api $g27D3 'complete' '{"data":{"id":4242,"identifier":"W9001","needs_review":false}}'
+Assert-Eq "27i: the completed marker is never written through a symlinked .stride/" 'False' ([string](Test-Path (Join-Path $g27Else3 '.heartbeat-completed')))
+
+# 27j (row 5): where the key comes from.
+Reset-G26
+$g27D = New-G27Project 'j'
+$env:GEMINI_SESSION_ID = 'gem-2'; $env:CLAUDE_SESSION_ID = $g27Sid
+$null = Invoke-G26 $g27D
+$null = Wait-G26 1
+Assert-Eq "27j: GEMINI_SESSION_ID wins over CLAUDE_SESSION_ID" (Get-G27Sha 'gem-2') ((Get-G26Last).body | ConvertFrom-Json).session_key
+Remove-Item Env:\GEMINI_SESSION_ID -ErrorAction SilentlyContinue
+Reset-G26; Remove-Item -Force (Join-Path $g27D '.stride/.session-signal-last')
+$null = Invoke-G26 $g27D
+$null = Wait-G26 1
+Assert-Eq "27j: CLAUDE_SESSION_ID is the fallback" $g27Key ((Get-G26Last).body | ConvertFrom-Json).session_key
+Remove-Item Env:\CLAUDE_SESSION_ID -ErrorAction SilentlyContinue
+Reset-G26
+$g27D = New-G27Project 'j2'
+$null = Invoke-G27Shell $g27D 'has space'
+$null = Invoke-G26 $g27D
+Assert-Eq "27j: an unsafe id gives no key and no signal" '0|False' "$(Get-G26Quiet)|$(Test-Path (Join-Path $g27D '.stride/.session-key'))"
+$in = @{ session_id = $g27Sid; agent_id = 'sub-agent-1'; tool_name = 'run_shell_command'; tool_input = @{ command = 'echo hi' } } | ConvertTo-Json -Compress
+$null = Invoke-HookScript -InputJson $in -Phase 'pre' -ProjectDir $g27D
+Assert-Eq "27j: a subagent's tool call keeps its parent's key" $g27Key ([string](Get-Content -Raw -LiteralPath (Join-Path $g27D '.stride/.session-key'))).Trim()
+$g27N = Join-Path $g27Dir 'not-stride'; New-Item -ItemType Directory -Force -Path $g27N | Out-Null
+Invoke-G27KeyWriter $g27N
+Assert-Eq "27j: no .stride.md writes no key and leaves no .stride/" 'False' ([string](Test-Path (Join-Path $g27N '.stride')))
+$g27D = New-G27Project 'j3'
+Invoke-G27KeyWriter $g27D
+Assert-Eq "27j: the same writer does write in a Stride project" $g27Key ([string](Get-Content -Raw -LiteralPath (Join-Path $g27D '.stride/.session-key') -ErrorAction SilentlyContinue)).Trim()
+$g27Else = Join-Path $g27Dir 'elsewhere'; New-Item -ItemType Directory -Force -Path $g27Else | Out-Null
+$g27D = New-G27Project 'j4'; Remove-Item -Recurse -Force (Join-Path $g27D '.stride')
+New-Item -ItemType SymbolicLink -Path (Join-Path $g27D '.stride') -Target $g27Else | Out-Null
+Invoke-G27KeyWriter $g27D
+Assert-Eq "27j: a symlinked .stride/ is never written through" 'False' ([string](Test-Path (Join-Path $g27Else '.session-key')))
+
+# 27m: break-it -- each guard, removed, lets the wrong thing through.
+$g27Src = [IO.File]::ReadAllText($HookScript)
+$g27Broken = Join-Path $g27Dir 'broken-hook.ps1'
+$g27Real = $HookScript
+# 1. Without the completed-pair check, a completed claim heartbeats its task.
+$g27B = $g27Src.Replace("foreach (`$f in @('.heartbeat-stopped', '.heartbeat-completed')) {", "foreach (`$f in @('.heartbeat-stopped')) {")
+[IO.File]::WriteAllText($g27Broken, $g27B)
+Reset-G26
+$g27D = New-G26Project '27-m1'; $null = Invoke-G27Shell $g27D; Set-G26Stamp $g27D -61
+[IO.File]::WriteAllText((Join-Path $g27D '.stride/.heartbeat-completed'), "4242:777`n")
+$HookScript = $g27Broken; $null = Invoke-G26 $g27D; $HookScript = $g27Real
+$null = Wait-G26 1; Start-Sleep -Milliseconds 800
+Assert-Eq "27m: break-it -- without the completed check, a completed claim sends a task heartbeat" '/api/tasks/4242/activity=1' $(if ($g27B -ceq $g27Src) { 'UNCHANGED' } else { Get-G27Paths })
+# 2. Without the section name, after_goal's signal names no activity.
+$g27B = $g27Src.Replace('Invoke-StrideHeartbeat -Activity $Section', 'Invoke-StrideHeartbeat')
+[IO.File]::WriteAllText($g27Broken, $g27B)
+Reset-G26
+$g27D = New-G26Project '27-m2'; [IO.File]::WriteAllText((Join-Path $g27D '.stride.md'), $g27Md)
+Set-G27SStamp $g27D -10; Set-G26Stamp $g27D -61
+$HookScript = $g27Broken; $null = Invoke-G27Api $g27D 'complete' $g27Done; $HookScript = $g27Real
+$null = Wait-G26 1
+Assert-Eq "27m: break-it -- without the section name, after_goal's signal names no activity" 'False' $(if ($g27B -ceq $g27Src) { 'UNCHANGED' } else { [string]((Get-G26Last).body.Contains('activity')) })
+# 3. Without the .stride.md guard, a non-Stride directory gets a key.
+$g27B = $g27Src.Replace("    if (-not (Test-Path -LiteralPath (Join-Path `$ProjectDir '.stride.md') -PathType Leaf)) { return }`n", '')
+[IO.File]::WriteAllText($g27Broken, $g27B)
+Remove-Item -Recurse -Force $g27N -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force -Path $g27N | Out-Null
+Invoke-G27KeyWriter $g27N $g27Broken
+Assert-Eq "27m: break-it -- without the .stride.md guard, a non-Stride directory gets a key" 'True' $(if ($g27B -ceq $g27Src) { 'UNCHANGED' } else { [string](Test-Path (Join-Path $g27N '.stride/.session-key')) })
+# 4. Without the reparse-point refusal, the key is written through a symlinked .stride/.
+$g27B = $g27Src.Replace("if (`$item -and (`$item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }", '')
+[IO.File]::WriteAllText($g27Broken, $g27B)
+$g27D = New-G27Project 'm4'; Remove-Item -Recurse -Force (Join-Path $g27D '.stride')
+$g27Else2 = Join-Path $g27Dir 'elsewhere2'; New-Item -ItemType Directory -Force -Path $g27Else2 | Out-Null
+New-Item -ItemType SymbolicLink -Path (Join-Path $g27D '.stride') -Target $g27Else2 | Out-Null
+Invoke-G27KeyWriter $g27D $g27Broken
+Assert-Eq "27m: break-it -- without the symlink refusal, the key lands outside the project" 'True' $(if ($g27B -ceq $g27Src) { 'UNCHANGED' } else { [string](Test-Path (Join-Path $g27Else2 '.session-key')) })
+# 5. Without the refusal in Write-CompletedClaim, the marker lands outside the project.
+$g27B = $g27Src.Replace("    if (`$dItem -and (`$dItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }`n", '')
+[IO.File]::WriteAllText($g27Broken, $g27B)
+Remove-Item -Force (Join-Path $g27Else3 '.heartbeat-completed') -ErrorAction SilentlyContinue
+$HookScript = $g27Broken; $null = Invoke-G27Api $g27D3 'complete' '{"data":{"id":4242,"identifier":"W9001","needs_review":false}}'; $HookScript = $g27Real
+Assert-Eq "27m: break-it -- without the completed-marker symlink refusal, the marker lands outside the project" 'True' $(if ($g27B -ceq $g27Src) { 'UNCHANGED' } else { [string](Test-Path (Join-Path $g27Else3 '.heartbeat-completed')) })
+Remove-Item -Force $g27Broken -ErrorAction SilentlyContinue
 Reset-G26
 
 Stop-Job $g26Job -ErrorAction SilentlyContinue
