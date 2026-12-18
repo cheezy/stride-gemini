@@ -4893,8 +4893,10 @@ Assert-Eq "26f: nor the URL in the tool input" '/api/tasks/4242/activity' $g26L.
 Assert-NotContains "26f: the hook prints no token" 'leaked_tok_9' ($g26R.Stdout + $g26R.Stderr)
 $g26Src = Get-Content -LiteralPath $HookScript
 $g26Disp = ($g26Src | Select-String -SimpleMatch "if (`$Phase -eq 'heartbeat') {" | Select-Object -First 1).LineNumber
-$g26Read = ($g26Src | Select-String -SimpleMatch '[Console]::OpenStandardInput()' | Select-Object -First 1).LineNumber
-Assert-Eq "26f: the heartbeat dispatch sits above the only stdin read" 'True' ([string]($g26Disp -gt 0 -and $g26Disp -lt $g26Read))
+# (W3333) The agent-step reader above it reads stdin too, only in its own
+# phases; this is the main read every other phase reaches.
+$g26Read = ($g26Src | Select-String -SimpleMatch '$stdinReader = New-Object System.IO.StreamReader([Console]::OpenStandardInput()' | Select-Object -First 1).LineNumber
+Assert-Eq "26f: the heartbeat dispatch sits above the main stdin read" 'True' ([string]($g26Disp -gt 0 -and $g26Disp -lt $g26Read))
 
 # 26g: a 404 is logged once; a 409 stops until the next claim.
 Reset-G26 '404 0'
@@ -4925,6 +4927,7 @@ Assert-Eq "26h: a garbage stamp sends" '2' ([string](Wait-G26 2))
 
 # 26i (acceptance criterion 2, no matrix row; hermetic): the claim keeps claim_id for the heartbeat.
 $g26D = New-G26Project 'i'; Remove-Item -Force (Join-Path $g26D '.stride-env-cache')
+[IO.File]::WriteAllText((Join-Path $g26D '.stride/.step-sent.4242.777.claim'), '')  # (W3333) count the heartbeat alone
 $g26Resp = '{"data":{"id":4242,"identifier":"W9001","title":"hb","status":"in_progress","complexity":"small","priority":"high"},"hook":{"name":"before_doing","env":{"AGENT_NAME":"Claude Opus 5.5"}},"claim_id":777}'
 $g26In = @{ session_id = 's'; tool_input = @{ command = "curl -sS -X POST $g26Api/api/tasks/claim -d @c.json | tee r.json" }; tool_response = @{ stdout = $g26Resp } } | ConvertTo-Json -Compress -Depth 5
 $null = Invoke-HookScript -InputJson $g26In -Phase 'post' -ProjectDir $g26D
@@ -4995,6 +4998,9 @@ function Invoke-G26ClaimPost {
     param([string]$Dir, [string[]]$Commands)
     [IO.File]::WriteAllText((Join-Path $Dir '.stride.md'), "## before_doing`n`n``````bash`n" + ($Commands -join "`n") + "`n```````n")
     Remove-Item -Force (Join-Path $Dir '.stride-env-cache') -ErrorAction SilentlyContinue
+    # (W3333) A claim now also posts its claim step; these cases count only
+    # heartbeats, so the step is marked sent already. Group 28 tests the step.
+    [IO.File]::WriteAllText((Join-Path $Dir '.stride/.step-sent.4242.777.claim'), '')
     $resp = '{"data":{"id":4242,"identifier":"W9001","title":"hb","status":"in_progress","complexity":"small","priority":"high"},"hook":{"name":"before_doing","env":{"AGENT_NAME":"Claude Opus 5.5"}},"claim_id":777}'
     $in = @{ session_id = 's'; tool_input = @{ command = "curl -sS -X POST $g26Api/api/tasks/claim -d @c.json | tee r.json" }; tool_response = @{ stdout = $resp } } | ConvertTo-Json -Compress -Depth 5
     return (Invoke-HookScript -InputJson $in -Phase 'post' -ProjectDir $Dir)
@@ -5272,8 +5278,10 @@ $null = Invoke-HookScript -InputJson '{"session_id":"stdin-only-id","tool_input"
 Assert-Eq "27h: a session id offered on the heartbeat's stdin is never read" '0|False' "$(Get-G26Quiet)|$(Test-Path (Join-Path $g27D '.stride/.session-key'))"
 $g27Lines = Get-Content -LiteralPath $HookScript
 $g27Disp = ($g27Lines | Select-String -SimpleMatch "if (`$Phase -eq 'session-signal-send') {" | Select-Object -First 1).LineNumber
-$g27Read = ($g27Lines | Select-String -SimpleMatch '[Console]::OpenStandardInput()' | Select-Object -First 1).LineNumber
-Assert-Eq "27h: the session-signal dispatch sits above the only stdin read" 'True' ([string]($g27Disp -gt 0 -and $g27Disp -lt $g27Read))
+# (W3333) The agent-step reader above it reads stdin too, only in its own
+# phases; this is the main read every other phase reaches.
+$g27Read = ($g27Lines | Select-String -SimpleMatch '$stdinReader = New-Object System.IO.StreamReader([Console]::OpenStandardInput()' | Select-Object -First 1).LineNumber
+Assert-Eq "27h: the session-signal dispatch sits above the main stdin read" 'True' ([string]($g27Disp -gt 0 -and $g27Disp -lt $g27Read))
 
 # 27i (row 4): a completed task kept for after_goal sends a signal, never the stop message.
 Reset-G26 '409 0 claim_released'
@@ -5375,6 +5383,285 @@ Reset-G26
 
 Stop-Job $g26Job -ErrorAction SilentlyContinue
 Remove-Job $g26Job -Force -ErrorAction SilentlyContinue
+# ============================================================
+# Test Group 28: W3333 -- the step events
+# (a port of stride W3273 and W3274; mirrors stride's PowerShell Group 54)
+# ============================================================
+# Mirrors bash Group 57 against its own HttpListener stand-in: claim finished,
+# complete started with the skipped steps, and started and finished around an
+# invoke_agent dispatch (28g). The byte-for-byte comparison with the bash twin
+# is bash 57h; 28a pins the same expected bodies here, and 28h breaks each call.
+Write-Host ""
+Write-Host "=== Test Group 28: W3333 step events ==="
+
+$g28Dir = Join-Path $TmpDir 'w3333'
+New-Item -ItemType Directory -Force -Path $g28Dir | Out-Null
+$g28Log = Join-Path $g28Dir 'requests.log'
+$g28Ctl = Join-Path $g28Dir 'control.txt'
+$g28Token = 'g28_fake_tok_9c2d'
+$g28Probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+$g28Probe.Start(); $g28Port = $g28Probe.LocalEndpoint.Port; $g28Probe.Stop()
+$g28Api = "http://127.0.0.1:$g28Port"
+Set-Content -LiteralPath $g28Ctl -Value '202 0' -NoNewline
+
+$g28Job = Start-Job -ArgumentList $g28Port, $g28Log, $g28Ctl -ScriptBlock {
+    param($Port, $Log, $Ctl)
+    $l = [System.Net.HttpListener]::new()
+    $l.Prefixes.Add("http://127.0.0.1:$Port/")
+    try {
+        $l.Start()
+        while ($true) {
+            $ctx = $l.GetContext()
+            $req = $ctx.Request
+            $ms = [System.IO.MemoryStream]::new()
+            $req.InputStream.CopyTo($ms)
+            $bytes = $ms.ToArray()
+            $rec = [ordered]@{ method = $req.HttpMethod; path = $req.Url.AbsolutePath
+                ctype = $req.Headers['Content-Type']; ua = $req.Headers['User-Agent']
+                auth = $req.Headers['Authorization']; body = [Text.Encoding]::UTF8.GetString($bytes) }
+            Add-Content -LiteralPath $Log -Value ($rec | ConvertTo-Json -Compress) -Encoding UTF8
+            # Control: "<status> <sleep seconds>".
+            $spec = (Get-Content -LiteralPath $Ctl -Raw).Trim() -split '\s+'
+            $status = [int]$spec[0]
+            $sleep = if ($spec.Count -gt 1) { [double]$spec[1] } else { 0 }
+            if ($sleep -gt 0) { Start-Sleep -Milliseconds ([int]($sleep * 1000)) }
+            $out = if ($status -ge 200 -and $status -lt 300) { '{"directive":null}' } else { '{"error":"claim_released"}' }
+            $ob = [Text.Encoding]::UTF8.GetBytes($out)
+            try {
+                $ctx.Response.StatusCode = $status
+                $ctx.Response.ContentType = 'application/json'
+                $ctx.Response.OutputStream.Write($ob, 0, $ob.Length)
+                $ctx.Response.OutputStream.Close()
+            } catch { }
+        }
+    } catch { } finally { if ($l.IsListening) { $l.Stop() } }
+}
+$null = Wait-ForListener -Port $g28Port
+
+$g28Ver = ''
+foreach ($l in [IO.File]::ReadAllLines((Join-Path $PSScriptRoot '../gemini-extension.json'))) {
+    if ($l -match '^\s*"version"\s*:\s*"([^"]*)"') { $g28Ver = $Matches[1]; break }
+}
+$g28Client = '"client":{"plugin":"stride-gemini","version":"' + $g28Ver + '"}'
+$g28Skips = '{"step":"explorer","state":"skipped","reason_code":"ran_inline","reason":"r"},{"step":"planner","state":"skipped","reason":"no code given"},{"step":"reviewer","state":"skipped","reason":"G28REASONSENTINEL"}'
+$g28ClaimBody = '{"claim_id":777,"events":[{"step":"claim","state":"finished"}],' + $g28Client + '}'
+$g28DoneBody = '{"claim_id":777,"events":[{"step":"complete","state":"started"},' + $g28Skips + '],' + $g28Client + '}'
+$g28Outcomes = '{"workflow_steps":[{"name":"explorer","dispatched":false,"reason_code":"ran_inline","reason":"r"},{"name":"planner","dispatched":false,"reason":"no code given"},{"name":"implementation","dispatched":true,"duration_ms":5},{"name":"reviewer","dispatched":false,"reason_code":"not_a_code","reason":"G28REASONSENTINEL"},{"name":"after_doing","dispatched":false,"reason":"hook"},{"name":"before_review","dispatched":false,"reason":"hook"}]}'
+$g28Resp = '{"data":{"id":4242,"identifier":"W9001","title":"st","status":"in_progress","complexity":"small","priority":"high"},"hook":{"name":"before_doing","env":{}},"claim_id":777}'
+# The completion call as stride-completing-tasks writes it: the task id is a
+# shell variable and the body is built from the outcomes file.
+$g28Cmd = 'curl -X PATCH "$STRIDE_API_URL/api/tasks/$TASK_ID/complete" -H "Authorization: Bearer $STRIDE_API_TOKEN" -H "Content-Type: application/json" -d "$(jq -n --slurpfile oc "$GEMINI_PROJECT_DIR/.stride/.outcomes-W9001.json" ''{workflow_steps: $oc[0].workflow_steps}'')" | tee "$GEMINI_PROJECT_DIR/.stride/.last-api-response.json"'
+
+function New-G28Project {
+    param([string]$Name, [switch]$Claimed)
+    $d = Join-Path $g28Dir "proj-$Name"
+    if (Test-Path $d) { Remove-Item -Recurse -Force $d }
+    New-Item -ItemType Directory -Force -Path (Join-Path $d '.stride') | Out-Null
+    [IO.File]::WriteAllText((Join-Path $d '.stride.md'), "## before_doing`n``````bash`n```````n")
+    [IO.File]::WriteAllText((Join-Path $d '.stride_auth.md'), "- **API URL:** ``$g28Api```n- **API Token:** ``$g28Token```n")
+    [IO.File]::WriteAllText((Join-Path $d '.stride/.outcomes-W9001.json'), $g28Outcomes)
+    if ($Claimed) {
+        [IO.File]::WriteAllText((Join-Path $d '.stride-env-cache'), "AGENT_NAME='Claude Opus 5.5'`nTASK_ID='4242'`nTASK_IDENTIFIER='W9001'`nTASK_CLAIM_ID='777'`n")
+    }
+    return $d
+}
+function Invoke-G28Claim {
+    param([string]$Dir, [string]$Resp = $g28Resp)
+    $in = @{ session_id = 's'; tool_input = @{ command = "curl -sS -X POST $g28Api/api/tasks/claim -d @c.json | tee r.json" }; tool_response = @{ stdout = $Resp } } | ConvertTo-Json -Compress -Depth 5
+    return (Invoke-HookScript -InputJson $in -Phase 'post' -ProjectDir $Dir)
+}
+function Invoke-G28Complete {
+    param([string]$Dir, [string]$Cmd = $g28Cmd)
+    $in = @{ session_id = 's'; tool_input = @{ command = $Cmd } } | ConvertTo-Json -Compress -Depth 5
+    return (Invoke-HookScript -InputJson $in -Phase 'pre' -ProjectDir $Dir)
+}
+function Get-G28Count { if (Test-Path -LiteralPath $g28Log) { @(Get-Content -LiteralPath $g28Log).Count } else { 0 } }
+function Wait-G28 {
+    param([int]$N, [int]$Tenths = 60)
+    for ($i = 0; $i -lt $Tenths -and (Get-G28Count) -lt $N; $i++) { Start-Sleep -Milliseconds 100 }
+    return (Get-G28Count)
+}
+function Get-G28Quiet { Start-Sleep -Milliseconds 2500; return (Get-G28Count) }
+function Get-G28Bodies { if (Test-Path -LiteralPath $g28Log) { @(Get-Content -LiteralPath $g28Log | ForEach-Object { ($_ | ConvertFrom-Json).body }) } else { @() } }
+function Get-G28Last {
+    if (Test-Path -LiteralPath $g28Log) { $all = @(Get-Content -LiteralPath $g28Log); if ($all.Count -gt 0) { return ($all[-1] | ConvertFrom-Json) } }
+    return [pscustomobject]@{ method = ''; path = ''; ctype = ''; ua = ''; auth = ''; body = '' }
+}
+function Reset-G28 { param([string]$Ctl = '202 0') Remove-Item -Force $g28Log -ErrorAction SilentlyContinue; Set-Content -LiteralPath $g28Ctl -Value $Ctl -NoNewline }
+
+# 28a (rows 0 and 3): claim finished in the background, then complete started
+# with the skipped steps from the outcomes file, once each.
+Reset-G28
+$g28D = New-G28Project 'a'
+$g28R = Invoke-G28Claim $g28D
+Assert-Eq "28a: the claim hook exits 0" '0' ([string]$g28R.ExitCode)
+Assert-Eq "28a: one claim post" '1' ([string](Wait-G28 1))
+$g28L = Get-G28Last
+Assert-Eq "28a: POST to the task's activity, with the token, JSON and the curl-like agent" "POST /api/tasks/4242/activity|Bearer $g28Token|application/json|curl/8.0 (stride-heartbeat)" "$($g28L.method) $($g28L.path)|$($g28L.auth)|$($g28L.ctype)|$($g28L.ua)"
+Assert-Eq "28a: the claim body is the bash twin's, byte for byte" $g28ClaimBody ([string]$g28L.body)
+Assert-Eq "28a: the claim's sent marker is kept" 'True' ([string](Test-Path (Join-Path $g28D '.stride/.step-sent.4242.777.claim')))
+$g28R = Invoke-G28Complete $g28D
+Assert-Eq "28a: the completion hook exits 0" '0' ([string]$g28R.ExitCode)
+Assert-Eq "28a: complete started is posted before the hook returns" '2' ([string](Get-G28Count))
+Assert-Eq "28a: with the skips from the outcomes file, in payload order" $g28DoneBody ([string](Get-G28Last).body)
+$null = Invoke-G28Complete $g28D
+$null = Invoke-G28Claim $g28D
+Assert-Eq "28a: a second claim and completion of the same pair send nothing more" '2' ([string](Get-G28Quiet))
+
+# 28b: the hook steps, an unknown reason_code and the sentinels.
+$g28All = (Get-G28Bodies) -join "`n"
+Assert-Eq "28b: no hook step is ever sent" 'False' ([string]($g28All -match '"step":"(before_doing|after_doing|before_review|after_review)"'))
+Assert-Eq "28b: an unknown reason_code is dropped and the reason kept" 'False|True' "$($g28All.Contains('not_a_code'))|$($g28All.Contains('G28REASONSENTINEL'))"
+Assert-Eq "28b: no step body names an agent or carries the token" 'False|False' "$($g28All.Contains('agent_name'))|$($g28All.Contains($g28Token))"
+
+# 28c: no outcomes file sends complete started alone; a numeric stem is read too.
+Reset-G28
+$g28D = New-G28Project 'c' -Claimed
+Remove-Item -Force (Join-Path $g28D '.stride/.outcomes-W9001.json')
+$null = Invoke-G28Complete $g28D
+Assert-Eq "28c: no outcomes file sends complete started alone" ('{"claim_id":777,"events":[{"step":"complete","state":"started"}],' + $g28Client + '}') ([string](Get-G28Last).body)
+Reset-G28
+$g28D = New-G28Project 'c2' -Claimed
+Move-Item (Join-Path $g28D '.stride/.outcomes-W9001.json') (Join-Path $g28D '.stride/.outcomes-4242.json')
+$null = Invoke-G28Complete $g28D
+Assert-Eq "28c: the numeric stem is read when the identifier's file is missing" $g28DoneBody ([string](Get-G28Last).body)
+
+# 28d: what is not a completion of the cached claim sends nothing.
+Reset-G28
+$g28D = New-G28Project 'd' -Claimed
+$null = Invoke-G28Complete $g28D ($g28Cmd -replace '\$TASK_ID/complete', '5151/complete')
+$null = Invoke-G28Complete $g28D ($g28Cmd -replace '\$TASK_ID/complete', '$OTHER/complete')
+$null = Invoke-G28Complete $g28D ($g28Cmd -replace '/complete', '/mark_reviewed')
+$null = Invoke-G28Complete $g28D 'echo /api/tasks/x'
+Assert-Eq "28d: another task's id, an unknown variable, mark_reviewed and a non-API command send nothing" '0' ([string](Get-G28Quiet))
+$null = Invoke-G28Complete $g28D ($g28Cmd -replace '\$TASK_ID/complete', '4242/complete')
+Assert-Eq "28d: the cached task's literal id sends" '1' ([string](Wait-G28 1))
+Reset-G28
+$g28D = New-G28Project 'd2'
+$null = Invoke-G28Claim $g28D '{"data":{"id":4242,"identifier":"W9001","title":"st","status":"in_progress","complexity":"small","priority":"high"}}'
+Assert-Eq "28d: a claim with no claim_id sends nothing" '0' ([string](Get-G28Quiet))
+
+# 28e (row 2): each opt-out sends nothing.
+foreach ($g28Off in @('0', 'false', 'off', 'no')) {
+    Reset-G28
+    $g28D = New-G28Project "e-$g28Off"
+    $env:STRIDE_LIVE_REPORTING = $g28Off
+    try { $null = Invoke-G28Claim $g28D; $null = Invoke-G28Complete $g28D } finally { Remove-Item Env:STRIDE_LIVE_REPORTING -ErrorAction SilentlyContinue }
+    Assert-Eq "28e: STRIDE_LIVE_REPORTING=$g28Off sends no step event and marks nothing" '0|False' "$(Get-G28Quiet)|$(Test-Path (Join-Path $g28D '.stride/.step-sent.4242.777.complete'))"
+}
+Reset-G28
+$g28D = New-G28Project 'e-file' -Claimed
+[IO.File]::WriteAllText((Join-Path $g28D '.stride.md'), "live_reporting: off`n`n## before_doing`n``````bash`n```````n")
+$null = Invoke-G28Complete $g28D
+Assert-Eq "28e: a live_reporting: off line sends nothing" '0' ([string](Get-G28Quiet))
+foreach ($g28F in @('.heartbeat-stopped', '.heartbeat-completed')) {
+    Reset-G28
+    $g28D = New-G28Project "e$g28F" -Claimed
+    [IO.File]::WriteAllText((Join-Path $g28D ".stride/$g28F"), "4242:777`n")
+    $null = Invoke-G28Complete $g28D
+    Assert-Eq "28e: a pair in $g28F sends nothing" '0' ([string](Get-G28Quiet))
+}
+
+# 28f (row 2): a hanging server never fails or holds the completion past 2 s.
+Reset-G28
+$g28D = New-G28Project 'f-base' -Claimed
+$g28Sw = [Diagnostics.Stopwatch]::StartNew(); $null = Invoke-G28Complete $g28D; $g28Sw.Stop()
+$g28Base = $g28Sw.ElapsedMilliseconds
+Reset-G28 '202 5'
+$g28D = New-G28Project 'f' -Claimed
+$g28Sw = [Diagnostics.Stopwatch]::StartNew(); $g28R = Invoke-G28Complete $g28D; $g28Sw.Stop()
+Assert-Eq "28f: exit 0, and the post adds at most its 2-second limit ($($g28Sw.ElapsedMilliseconds) ms against $g28Base ms)" '0|True' "$($g28R.ExitCode)|$(($g28Sw.ElapsedMilliseconds - $g28Base) -lt 3500)"
+Start-Sleep -Seconds 4
+Reset-G28 '409 0'
+$g28D = New-G28Project 'f-409' -Claimed
+$g28R = Invoke-G28Complete $g28D
+Assert-Eq "28f: a 409 never fails the completion hook" '0' ([string]$g28R.ExitCode)
+
+# 28g (rows 3 and 4): an invoke_agent dispatch sends started, then finished
+# with a duration_ms; the prompt is never read.
+function Invoke-G28Agent {
+    param([string]$Dir, [string]$Phase, [string]$Type, [string]$Key = 'agent_name', [string]$Id = '')
+    $ti = [ordered]@{ prompt = "G28PROMPTSENTINEL $g28Token"; description = $g28Token }
+    $ti[$Key] = $Type
+    $o = [ordered]@{ session_id = 's'; tool_name = 'invoke_agent'; tool_input = $ti }
+    if ($Id) { $o['tool_use_id'] = $Id }
+    if ($Phase -eq 'agent-step-post') { $o['tool_response'] = "G28OUTSENTINEL $g28Token" }
+    return (Invoke-HookScript -InputJson ($o | ConvertTo-Json -Compress -Depth 5) -Phase $Phase -ProjectDir $Dir)
+}
+foreach ($g28Pair in @('task-explorer=explorer', 'stride:task-explorer=explorer', 'Plan=planner', 'task-reviewer=reviewer')) {
+    $g28Type, $g28Step = $g28Pair -split '='
+    Reset-G28
+    $g28D = New-G28Project "g-$g28Step-$($g28Type -replace ':','_')" -Claimed
+    $g28R = Invoke-G28Agent $g28D 'agent-step' $g28Type
+    Assert-Eq "28g: $g28Type started exits 0 and prints nothing" '0|' ("$($g28R.ExitCode)|$(([string]$g28R.Stdout).Trim())")
+    Assert-Eq "28g: $g28Type started" ('{"claim_id":777,"events":[{"step":"' + $g28Step + '","state":"started"}],' + $g28Client + '}') $(if ((Wait-G28 1) -ge 1) { [string](Get-G28Last).body } else { 'none' })
+    Start-Sleep -Milliseconds 50
+    $null = Invoke-G28Agent $g28D 'agent-step-post' $g28Type
+    $null = Wait-G28 2
+    $g28E = ((Get-G28Last).body | ConvertFrom-Json).events[0]
+    Assert-Eq "28g: $g28Type finished with a duration_ms" "$g28Step|finished|True" "$($g28E.step)|$($g28E.state)|$($g28E.duration_ms -is [long] -or $g28E.duration_ms -is [int])"
+}
+Reset-G28
+$g28D = New-G28Project 'g-sub' -Claimed
+$null = Invoke-G28Agent $g28D 'agent-step' 'task-reviewer' 'subagent_type'
+Assert-Eq "28g: subagent_type is read when agent_name is absent" 'reviewer' $(if ((Wait-G28 1) -ge 1) { [string]((Get-G28Last).body | ConvertFrom-Json).events[0].step } else { 'none' })
+Reset-G28
+$g28D = New-G28Project 'g-none' -Claimed
+foreach ($g28Bad in @('task-enricher', 'explorer', 'bad type!')) {
+    $null = Invoke-G28Agent $g28D 'agent-step' $g28Bad
+    $null = Invoke-G28Agent $g28D 'agent-step-post' $g28Bad
+}
+Assert-Eq "28g: other agent names send nothing" '0' ([string](Get-G28Quiet))
+$g28D = New-G28Project 'g-noclaim'
+$null = Invoke-G28Agent $g28D 'agent-step' 'task-explorer'
+Assert-Eq "28g: with no claim a dispatch sends nothing" '0' ([string](Get-G28Quiet))
+Reset-G28
+$g28D = New-G28Project 'g-rounds' -Claimed
+foreach ($g28I in 1, 2) { $null = Invoke-G28Agent $g28D 'agent-step' 'task-reviewer'; $null = Invoke-G28Agent $g28D 'agent-step-post' 'task-reviewer' }
+Assert-Eq "28g: with no tool-use id two review rounds send four" '4' ([string](Wait-G28 4))
+$g28Bodies = (Get-G28Bodies) -join "`n"
+$g28Files = [string](Get-ChildItem -Force -Recurse -File -Path (Get-ChildItem -Directory (Join-Path $g28Dir 'proj-g-*') | ForEach-Object { Join-Path $_.FullName '.stride' }) -ErrorAction SilentlyContinue | ForEach-Object { [IO.File]::ReadAllText($_.FullName) })
+Assert-Eq "28g: the prompt, description and response never reach a request or a file under .stride" 'False|False|False|False' "$($g28Bodies.Contains($g28Token))|$(($g28Bodies + $g28Files).Contains('G28PROMPTSENTINEL'))|$(($g28Bodies + $g28Files).Contains('G28OUTSENTINEL'))|$($g28Files.Contains($g28Token))"
+Reset-G28
+$env:STRIDE_LIVE_REPORTING = '0'
+try { $g28D = New-G28Project 'g-off' -Claimed; $null = Invoke-G28Agent $g28D 'agent-step' 'task-explorer' } finally { Remove-Item Env:STRIDE_LIVE_REPORTING -ErrorAction SilentlyContinue }
+Assert-Eq "28g: STRIDE_LIVE_REPORTING=0 sends no dispatch event" '0' ([string](Get-G28Quiet))
+Reset-G28 '202 5'
+$g28D = New-G28Project 'g-hang' -Claimed
+$g28Sw = [Diagnostics.Stopwatch]::StartNew(); $g28R = Invoke-G28Agent $g28D 'agent-step' 'task-explorer'; $g28Sw.Stop()
+Assert-Eq "28g: a hanging server never fails or holds a dispatch ($($g28Sw.ElapsedMilliseconds) ms)" '0|True' "$($g28R.ExitCode)|$($g28Sw.ElapsedMilliseconds -lt 4000)"
+Start-Sleep -Seconds 4
+Reset-G28
+
+# 28h: break-it -- each call site and the Gemini agent name, removed, sends nothing.
+$g28Src = [IO.File]::ReadAllText($HookScript)
+$g28Broken = Join-Path $g28Dir 'broken-hook.ps1'
+$g28Real = $HookScript
+$g28B = $g28Src.Replace("        'task-explorer' { return 'explorer' }`n", '')
+[IO.File]::WriteAllText($g28Broken, $g28B)
+Reset-G28
+$g28D = New-G28Project 'h1' -Claimed
+$HookScript = $g28Broken; $null = Invoke-G28Agent $g28D 'agent-step' 'task-explorer'; $HookScript = $g28Real
+Assert-Eq "28h: break-it -- without the Gemini agent name a task-explorer dispatch sends nothing" '0' $(if ($g28B -ceq $g28Src) { 'UNCHANGED' } else { [string](Get-G28Quiet) })
+$g28B = $g28Src.Replace('    try { Invoke-StrideStepClaim -TaskId $script:TaskOwnerId -ClaimId $script:TaskClaimId | Out-Null } catch { }', '')
+[IO.File]::WriteAllText($g28Broken, $g28B)
+Reset-G28
+$g28D = New-G28Project 'h2'
+$HookScript = $g28Broken; $null = Invoke-G28Claim $g28D; $HookScript = $g28Real
+Assert-Eq "28h: break-it -- without the claim call a claim sends nothing" '0' $(if ($g28B -ceq $g28Src) { 'UNCHANGED' } else { [string](Get-G28Quiet) })
+$g28B = $g28Src.Replace('if ($stTarget) { Invoke-StrideStepComplete -TaskId $stTarget.TaskId -PayloadFile $stTarget.File | Out-Null }', '')
+[IO.File]::WriteAllText($g28Broken, $g28B)
+Reset-G28
+$g28D = New-G28Project 'h3' -Claimed
+$HookScript = $g28Broken; $null = Invoke-G28Complete $g28D; $HookScript = $g28Real
+Assert-Eq "28h: break-it -- without the complete call a completion sends nothing" '0' $(if ($g28B -ceq $g28Src) { 'UNCHANGED' } else { [string](Get-G28Quiet) })
+Remove-Item -Force $g28Broken -ErrorAction SilentlyContinue
+Reset-G28
+
+Stop-Job $g28Job -ErrorAction SilentlyContinue
+Remove-Job $g28Job -Force -ErrorAction SilentlyContinue
+
+
 # ============================================================
 # Summary
 # ============================================================

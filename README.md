@@ -371,6 +371,31 @@ What this runtime cannot promise:
 - **Subagents.** Only `session_id` is read, never `agent_id`, so a subagent whose hook input carries its parent's `session_id` keeps the parent's key. Whether Gemini's subagents pass the parent's id is not verified here.
 - **Two sessions in one project directory** share `.stride/.session-key`, so the last shell call's key wins, unless `GEMINI_SESSION_ID` is set in each session's environment.
 
+### The step events
+
+While you hold a claim, the hooks also tell Stride which workflow step the agent is in, so its live card on `/agents` shows the current step and the time in it (W3333, a port of stride W3273 and W3274).
+
+- **When.** Three moments:
+  - **Claim.** After a claim whose own response proved the task and carried a `claim_id`, the `run_shell_command` `AfterTool` hook sends `{"step":"claim","state":"finished"}` in the background, before `## before_doing` runs.
+  - **Complete.** Once `## after_doing` has passed on a completion call, the `run_shell_command` `BeforeTool` hook sends `{"step":"complete","state":"started"}` and one `{"step":…,"state":"skipped"}` event for each `workflow_steps` entry with `dispatched: false` among `explorer`, `planner`, `implementation` and `reviewer`, in one request, in the foreground (at most 2 seconds) so it lands while the claim is still held. Each skipped event carries its `reason_code` only when it is one of the six codes, and its `reason` cut to 200 code points. A failing `## after_doing` sends nothing.
+  - **A subagent dispatch.** Gemini CLI runs a subagent through its `invoke_agent` tool, and `BeforeTool` and `AfterTool` fire around that call (measured on CLI 0.65.0, `docs/HOOK_RESEARCH.md`). So `hooks/hooks.json` runs `hooks/stride-hook.sh agent-step` on `BeforeTool` and `agent-step-post` on `AfterTool` for the `invoke_agent` matcher, timeout 5000 ms. A dispatch of `task-explorer` or `task-reviewer` (or `stride:task-explorer`, `stride:task-reviewer` or `Plan`) sends `{"step":"explorer"|"planner"|"reviewer","state":"started"}` before it runs and `{…,"state":"finished","duration_ms":N}` after it returns. Any other agent, or no claim, sends nothing. This extension's planner is an inline step, so a planner event goes out only when a `Plan` agent is invoked; otherwise the planner shows as skipped at completion.
+- **What.** `POST /api/tasks/<id>/activity` with the heartbeat's headers, token handling and hosts, and the body `{"claim_id":<n>,"events":[…],"client":{"plugin":"stride-gemini","version":"<v>"}}`; no `agent_name`. The body reaches curl from a 0600 `.stride/.heartbeat-body.*` file, never its argument list.
+- **Which task.** The task and claim id come from `.stride-env-cache`. The documented completion URL carries its task id in a shell variable (`$TASK_ID`), so for that variable the id is read from the cache; a literal numeric id in the URL must match it, and any other segment (another task's identifier, another variable) sends nothing.
+- **Where the skipped steps come from.** The hook cannot read a body built by `jq` inside the command, so it reads `workflow_steps` from `.stride/.outcomes-<IDENTIFIER>.json` (else `.outcomes-<id>.json`), the file the completing skill writes and merges into the body with `--slurpfile oc`. A missing or symlinked file sends `complete started` alone.
+- **Hook steps are never sent.** `before_doing`, `after_doing`, `before_review` and `after_review` are never sent, even as skipped: the server refuses a whole request holding one with `422`.
+- **What is read from a dispatch.** Only the agent's name (`tool_input.agent_name`, else `tool_input.subagent_type`) and a top-level `tool_use_id`, each checked against a fixed charset inside `jq`. The prompt, any description and `tool_response` are never read into the script, written or sent, and `tool_use_id` is only a local file key.
+- **Once each.** Each claim and complete step is sent once per claim (`.stride/.step-sent.<task>.<claim>.<step>`, created atomically). A dispatch's start time sits in `.stride/.agent-step.*` until its finished event takes it; a dispatch whose `AfterTool` never fires leaves its stamp, which the next claim removes.
+- **Never in the way.** Every step post is bounded at 2 seconds, never fails or blocks a tool call, and prints nothing. Failures go to `.stride/heartbeat.log` as lines tagged `step=<name>`; a `409` stops the pair as the heartbeat's does, and an older server's `404` is logged once.
+- **Opting out.** The heartbeat's opt-outs (`STRIDE_LIVE_REPORTING` set to `0`, `false`, `off` or `no`, or a `live_reporting: off` line in `.stride.md`) turn the step events off too.
+- **Both twins.** `hooks/hooks.json` registers the bash script; `hooks/stride-hook.ps1` carries the same phases and sends the same request bytes.
+- **No task-runner.** This extension has no task-runner agent, so stride's rule that a runner claims as `<dispatcher> (stride:task-runner)` and the `dispatcher_agent_name` field (porting guide section 25) do not apply.
+
+What this runtime cannot promise:
+
+- **The agent-name key is assumed.** The measured hook input names `tool_name` and `tool_input` but not the `invoke_agent` argument that holds the agent's name. If Gemini calls it something other than `agent_name` or `subagent_type`, dispatches send nothing and only the claim and complete events reach the board.
+- **No tool-use id.** Gemini's measured hook input carries no `tool_use_id`, so every dispatch uses the key `_`: no sent marker, and the last start stamp wins. Two parallel dispatches of the same agent each send `started`, and only the first to return sends `finished` with a `duration_ms` (the second sends `finished` without one). A second review round reports again, as it should.
+- A completion command whose `## after_doing` passes but whose request then never runs still sends `complete started`.
+
 ### Environment Variable Caching
 
 After a successful task claim, hook scripts extract task metadata (TASK_ID, TASK_IDENTIFIER, TASK_TITLE, etc.) from the API response and cache them to `.stride-env-cache`. Subsequent hooks can reference these variables in `.stride.md` commands (e.g., `$TASK_IDENTIFIER`). The cache is cleaned up after the `after_review` hook.

@@ -23,28 +23,37 @@ The audit also found **zero** GitHub releases without a matching tag, so the rec
 
 ## [Unreleased]
 
+## [1.60.0] - 2026-12-18
+
 ### Added
+
+- **Step events** (W3333, a port of stride W3273 and W3274). While a task is claimed, the hooks post step events to `POST /api/tasks/:id/activity`, so a Gemini agent's live card on `/agents` shows its current step and the time in it. After a claim whose own response proved the task and carried a `claim_id`, the `run_shell_command` `AfterTool` hook sends `{"step":"claim","state":"finished"}` in the background. Once `## after_doing` has passed on a completion call, the `BeforeTool` hook sends `{"step":"complete","state":"started"}` and one skipped event per `workflow_steps` entry with `dispatched: false` among `explorer`, `planner`, `implementation` and `reviewer`, in the foreground within 2 seconds so it lands while the claim is held; it never sends a hook step, which the server refuses with `422`, keeps a `reason_code` only when it is one of the six codes and cuts `reason` to 200 code points. The documented completion URL carries the task id in a shell variable, so the id comes from `.stride-env-cache`, and the skipped steps come from `.stride/.outcomes-<stem>.json`, which the completing skill now writes and merges into the body with `--slurpfile oc`. Gemini CLI runs a subagent through `invoke_agent`, and `BeforeTool` and `AfterTool` fire around it (`docs/HOOK_RESEARCH.md`), so `hooks/hooks.json` gains `invoke_agent` entries running `agent-step` and `agent-step-post`, timeout 5000 ms: a dispatch of `task-explorer` or `task-reviewer` (or `stride:task-explorer`, `stride:task-reviewer` or `Plan`) sends `started` before it runs and `finished` with `duration_ms` after it returns. Only `tool_input.agent_name` (else `tool_input.subagent_type`) and a top-level `tool_use_id` are read, charset-checked; the prompt is never read, written or sent. The agent-name key is assumed, not measured, and Gemini sends no tool-use id, so dispatches share the key `_` and the last start stamp wins. The heartbeat block is resynced to stride 1.97.0's verbatim but for the manifest path, plugin name and session-id source: step bodies carry no agent name and reach curl from a 0600 file, and log lines are tagged `step=<name>`. This extension has no task-runner agent, so stride's dispatcher-name rule does not apply. The PowerShell twin carries the same phases and bytes. README and SECURITY.md describe the events, and Test Group 57 (bash) and Group 28 (PowerShell) cover them.
+
+### Also in this release: the continuous-mode skip list (W3328)
+
+#### Added
 
 - **Continuous mode skips a task it cannot finish and goes on** (W3328, a port of stride W3323 and the skip-list half of W3324). A task-level failure in continuous mode (tests you cannot make pass, a blocking hook you could not clear, a review you cannot complete, a task too sparse to implement, a confirm read that disagrees, the same claim failing twice, or a task waiting on something outside the session) no longer stops the loop: the agent adds the task to the session's skip list with the new `hooks/stride-skip-list.sh` and its PowerShell twin `hooks/stride-skip-list.ps1` (`add`, `list`, `exclude`, `clear`; `.stride/.session-skip`, one tab-separated line of session id, identifier, reason, recheck and added times, never task content or a token), unclaims it, stashes its half-done work with `git stash push --include-untracked`, reports one line and returns to Step 1. `waiting_external` is offered again after an hour and `claim_blocked` after 15 minutes. Only a session-wide error (401 or 403, an API it cannot reach, missing configuration) or the user's stop ends the loop. Step 0 clears the skip list in every session. The helpers are stride's at 34838b6 with this extension's project root and session id (`GEMINI_PROJECT_DIR`, else `CLAUDE_PROJECT_DIR`, else the working directory; `GEMINI_SESSION_ID`, else `CLAUDE_SESSION_ID`, else `unknown` — the rules `stride-continuous.sh` and `stride-wait.sh` already use, so all of them read one `.stride/` and one id). The new `hooks/test-continuous-skip.sh` covers both helpers, both wait scripts' `exclude=` and the doc parity of the dispositions.
 
-### Changed
+#### Changed
 
 - **The ready wait sends the skip list as `exclude=`** (W3328, a port of stride W3323). `hooks/stride-wait.sh ready` and `hooks/stride-wait.ps1 ready` re-read the live skip list on every poll and append `&exclude=<IDENTIFIERS>`, validated to identifiers and commas; a 422 while `exclude=` was sent drops it for the rest of the run instead of ending the wait, and an identifier on the whole live list is never printed, even from an older server that ignores the parameter.
 - **The AfterAgent gate never names a skipped task claimable** (W3328, a port of stride W3324). After a `needs_review=false` completion, while this session's `.stride/.continuous-mode` is present, `hooks/stride-stop-gate.sh` and `.ps1` send the skip list as `exclude=` on their `/next` check, ask once more without it on a 422, and permit rather than deny when the answer names a skipped task, before the re-block budget is spent. With no skip file, or no continuous-mode file of this session's, the request is the one the gate always made. `hooks/test-stride-stop-gate.sh` gains the skip-list cases for both halves.
 - **The continuous-mode canon entries move to v2.** `continuous-mode-opt-in`, `wait-script-contract` and `continuous-waiting-state` in `skills/stride-workflow/optional-continuous-mode.md` now carry v2, with the skip list, the skip dispositions and "a skip is not a terminal state". Test Group 53 in `hooks/test-stride-hook.sh` and `.ps1` pins the new versions and the new hook files, and Group 37g pins the stop gate's new blobs.
 
-### Fixed (beyond the canon at 34838b6)
+#### Fixed (beyond the canon at 34838b6)
 
 - **The skip helpers refuse what the server would refuse.** `hooks/stride-skip-list.sh` runs in the C locale, so under a UTF-8 locale bash's `[A-Za-z]` no longer accepts letters such as `É` or `ß` that would make `/next` answer 422 and drop the whole list; the wait and gate guards spell their character set out instead of using a range. `hooks/stride-skip-list.ps1` compares the reason and a `0` recheck ordinally, as its reader already did, so a value padded with an ignorable code point such as U+00AD is refused as bash refuses it, and validates an identifier before upper-casing it, so a dotless i or long s cannot become `I` or `S` and pass. Its `clear` never removes a `.session-skip` that is a directory (it printed a confirmation prompt on stdout, and a newline on stdin deleted the directory recursively); it prints `not cleared`, as bash's `rm -f` does.
 - **`clear` says when it could not clear.** Both helpers print `not cleared` when the skip file is still there after the remove, and the skill's Step 0 clears the list as its own step in every session, on or off.
 - **The skip procedure stops instead of looping on a failed skip.** `optional-continuous-mode.md` says to stop when `add` prints `not added`, and when a stash fails or a tree (a nested repository included, each stashed on its own) still has changes afterwards, so the next task never starts on this task's edits.
 
-### Not carried from stride W3323 to W3325
+#### Not carried from stride W3323 to W3325
 
 - **The running-subagent permit** in the Stop gate (stride W3324): this extension has no task runner and no dispatcher mode, and Gemini CLI's AfterAgent input names no running agents, so no runner can be working while the gate runs.
 - **The `dirty_tree` skip reason and its dispatch check** (stride W3325): dispatcher mode only.
 - **The runner-record dispositions** (stride W3323's dispatcher-mode table): no task runner here.
 - **Canon's `.stride.md` walk for the project root**: this extension keeps the `GEMINI_PROJECT_DIR`-else-`CLAUDE_PROJECT_DIR`-else-working-directory rule its opt-in helper and wait script share, so the skip list always sits beside `.stride/.continuous-mode`.
+
 
 ## [1.59.0] - 2026-12-17
 

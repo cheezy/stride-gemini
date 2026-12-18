@@ -279,12 +279,28 @@ call BEFORE the curl reads the file BEFORE the hook has populated it. See
 the "Why inline?" paragraph in the [Per-File Diff Capture (Optional)](#per-file-diff-capture-optional)
 section below.
 
+**Write `workflow_steps` to the outcomes file first (W3333).** Before the curl,
+write `$GEMINI_PROJECT_DIR/.stride/.outcomes-<IDENTIFIER>.json` with your
+file-editing tool: one JSON object, `{"workflow_steps": [ ... ]}`, holding the
+six entries exactly as you will send them. The stem is the task identifier
+when it is a plain 1-64 character `[A-Za-z0-9_-]` token, else the numeric task
+id. The curl reads the array back with `--slurpfile oc`, so no skip `reason`
+travels through a shell literal, and the `after_doing` hook reads the same
+file to send the live step events: complete started, and one skipped event per
+`explorer`, `planner`, `implementation` or `reviewer` entry with
+`dispatched: false` (see the README's "The step events"). Write it only where
+`.stride/` is a real directory and nothing, or a file you wrote for this
+completion, sits at that path. A missing file makes `jq` fail, so the request
+goes out with no body and is refused, rather than sent without
+`workflow_steps`. Delete the file after a `2xx`.
+
 ```bash
 curl -X PATCH "$STRIDE_API_URL/api/tasks/$TASK_ID/complete" \
   -H "Authorization: Bearer $STRIDE_API_TOKEN" \
   -H 'Content-Type: application/json' \
   -d "$(jq -n \
     --argjson cf "$(cat "$GEMINI_PROJECT_DIR/.stride-changed-files.json" 2>/dev/null || echo '[]')" \
+    --slurpfile oc "$GEMINI_PROJECT_DIR/.stride/.outcomes-<IDENTIFIER>.json" \
     --arg agent_name 'Gemini CLI' \
     --arg notes 'All tests passing. PR #123 created.' \
     --arg summary 'Brief one-line summary for tracking.' \
@@ -304,14 +320,7 @@ curl -X PATCH "$STRIDE_API_URL/api/tasks/$TASK_ID/complete" \
        before_review_result: {exit_code: 0, output: "...", duration_ms: 2340},
        explorer_result: {dispatched: true, summary: "...", duration_ms: 12450},
        reviewer_result: {dispatched: true, duration_ms: 15300, summary: "...", issues_found: 0, acceptance_criteria_checked: 5, schema_version: "1.7", status: "approved", issue_counts: {critical: 0, important: 0, minor: 0}, issues: [], acceptance_criteria: [], project_checks: [], testing_strategy: {status: "passed"}, patterns: {status: "passed"}, pitfalls: {status: "passed"}, security_considerations: {status: "passed"}},
-       workflow_steps: [
-         {name: "explorer", dispatched: true, duration_ms: 12450},
-         {name: "planner", dispatched: true, duration_ms: 8200},
-         {name: "implementation", dispatched: true, duration_ms: 1820000},
-         {name: "reviewer", dispatched: true, duration_ms: 15300},
-         {name: "after_doing", dispatched: true, duration_ms: 45678},
-         {name: "before_review", dispatched: true, duration_ms: 2340}
-       ]
+       workflow_steps: $oc[0].workflow_steps
      }')"
 ```
 

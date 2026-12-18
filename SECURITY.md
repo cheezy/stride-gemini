@@ -31,6 +31,17 @@ While no task is claimed, the same `heartbeat` and `heartbeat-post` phases, and 
 - **Local files under `.stride/`:** `.session-key` (the hash), `.session-signal-last` (a timestamp), `.session-signal-404` (an empty logged-once marker) and `.heartbeat-completed` (the `<task id>:<claim id>` of the last successful completion, never written through a symlinked `.stride/`). `heartbeat.log` gains `signal` lines with the same fixed fields. Never the key, the token, a header or a response body.
 - **What reaches the model:** nothing. A session signal never prints, never writes a stop notice and never stops anything.
 
+## The step events
+
+While a task is claimed, the hooks post step events (W3333, a port of stride W3273 and W3274): `claim` finished after a claim, `complete` started and the skipped steps just before a completion, and `explorer`, `planner` or `reviewer` started and finished around an `invoke_agent` dispatch.
+
+- **Request:** `POST /api/tasks/<id>/activity` with the heartbeat's headers, hosts, token handling and 2-second limit, and the body `{"claim_id":<n>,"events":[…],"client":{"plugin":"stride-gemini","version":"<v>"}}`. The body is written to a 0600 `.stride/.heartbeat-body.*` file and passed to curl as `--data-binary @file`, never in its argument list.
+- **The prompt is never read.** The `agent-step` phases read only the agent's name (`tool_input.agent_name`, else `tool_input.subagent_type`) and a top-level `tool_use_id`, inside `jq` (in PowerShell, one JSON parse whose text is dropped at once), each checked against a fixed charset; the prompt, any description and `tool_response` never reach a shell variable, a file or a request. The completion's skipped steps are read from `workflow_steps` in `.stride/.outcomes-<stem>.json` (name, `dispatched`, `reason_code` and `reason`, cut to 200 code points); that `reason` is the only free text a step post carries.
+- **Never sent:** the prompt, `tool_use_id`, the command, the agent name, hook output, file contents or diffs, and never a hook step.
+- **Local files:** `.stride/.step-sent.*` (empty markers), `.stride/.agent-step.*` (a start time in milliseconds) and `.stride/.heartbeat-body.*` (removed after each post). Neither a symlinked `.stride/` nor a symlinked outcomes file or stamp is read. Log lines are tagged `step=<name>` and carry fixed fields only; never a body, a reason or the token.
+- **What reaches the model:** nothing. The phases print nothing and always exit 0.
+- **Opt-out:** the heartbeat's opt-outs turn them off too.
+
 ## Other network calls
 
 The claim's attachment download, the changed-files upload, the Stop gate and the continuous-mode wait script also call the same API URL; the README describes each. Not all of them keep the token off the command line yet: the changed-files upload in `hooks/stride-hook.sh` and the Stop gate in `hooks/stride-stop-gate.sh` pass it as a curl `-H` argument, so it is visible in the process list while that bounded call runs. The PowerShell twins make their calls in-process.

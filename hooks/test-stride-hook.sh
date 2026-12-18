@@ -10091,6 +10091,9 @@ G55PY
   }
   G55_TASK='"data":{"id":4242,"identifier":"W55","title":"hb","status":"in_progress","complexity":"small","priority":"high"},"hook":{"name":"before_doing","env":{}}'
   G55_D=$(g55_proj j); rm -f "$G55_D/.stride-env-cache"
+  # (W3333) A claim now also posts its claim step event; marking it sent keeps
+  # these counts to the heartbeat alone.
+  : > "$G55_D/.stride/.step-sent.4242.901.claim"
   G55_OUT=$(g55_claim "$G55_D" "{$G55_TASK,\"claim_id\":901}")
   assert_eq "55j: TASK_CLAIM_ID is written from the claim response" "TASK_CLAIM_ID='901'" \
     "$(grep '^TASK_CLAIM_ID=' "$G55_D/.stride-env-cache" 2>/dev/null)"
@@ -10113,6 +10116,7 @@ G55PY
   g55_claim "$G55_D" '{"error":"no_tasks_available"}' > /dev/null
   assert_eq "55j: a claim with no task keeps the old identity but drops the old claim id" "TASK_ID='1'|0" \
     "$(grep '^TASK_ID=' "$G55_D/.stride-env-cache" 2>/dev/null)|$(grep -c '^TASK_CLAIM_ID=' "$G55_D/.stride-env-cache" 2>/dev/null)"
+  : > "$G55_D/.stride/.step-sent.4242.902.claim"
   g55_claim "$G55_D" "{$G55_TASK,\"claim_id\":902}" > /dev/null
   g55_reset; g55_stamp "$G55_D" -61
   g55_run "$G55_D"
@@ -10127,6 +10131,9 @@ G55PY
     local _d="$1"; shift
     { printf '## before_doing\n\n```bash\n'; printf '%s\n' "$@"; printf '```\n'; } > "$_d/.stride.md"
     rm -f "$_d/.stride-env-cache"
+    # (W3333) A claim now also posts its claim step event; marking it sent keeps
+    # these counts to the heartbeat alone.
+    : > "$_d/.stride/.step-sent.4242.777.claim"
     G55_OUT=$(g55_claim "$_d" "{$G55_TASK,\"claim_id\":777}")
     G55_RC=$?
   }
@@ -10191,6 +10198,7 @@ G55PY
     G55_Q=$(g55_proj m-ps); g55_stamp "$G55_Q" -61
     printf '## before_doing\n\n```bash\necho one\necho two\n```\n' > "$G55_Q/.stride.md"
     rm -f "$G55_Q/.stride-env-cache"; g55_reset
+    : > "$G55_Q/.stride/.step-sent.4242.777.claim"  # (W3333) count the heartbeat alone
     jq -nc --arg c "curl -sS -X POST $G55_API/api/tasks/claim -d @c.json | tee r.json" --arg r "{$G55_TASK,\"claim_id\":777}" \
       '{session_id:"s55",tool_input:{command:$c},tool_response:{stdout:$r}}' \
       | GEMINI_PROJECT_DIR="$G55_Q" pwsh -NoProfile -File "$SCRIPT_DIR/stride-hook.ps1" post > /dev/null 2>&1
@@ -10250,6 +10258,7 @@ G55PY
   g55_reset
   G55_D=$(g55_proj o2); g55_stamp "$G55_D" -61
   printf '## before_doing\n\n```bash\necho one\n```\n' > "$G55_D/.stride.md"; rm -f "$G55_D/.stride-env-cache"
+  : > "$G55_D/.stride/.step-sent.4242.777.claim"  # (W3333) count the heartbeat alone
   jq -nc --arg c "curl -sS -X POST $G55_API/api/tasks/claim -d @c.json | tee r.json" --arg r "{$G55_TASK,\"claim_id\":777}" \
     '{session_id:"s55",tool_input:{command:$c},tool_response:{stdout:$r}}' \
     | GEMINI_PROJECT_DIR="$G55_D" bash "$G55_BROKEN" post > /dev/null 2>&1
@@ -10753,6 +10762,640 @@ G56MD
   kill "$G56_SRV_PID" 2>/dev/null || :
   wait "$G56_SRV_PID" 2>/dev/null || :
 fi
+
+# ============================================================
+# Test Group 57: W3333 -- the step events
+# (a port of stride W3273 and W3274, by way of stride-codex W3331)
+# ============================================================
+# While a task is claimed: claim finished after a claim (run_shell_command
+# AfterTool), complete started plus the skipped steps just before a completion
+# (BeforeTool, once ## after_doing has passed), and started and finished around
+# an invoke_agent call that dispatches task-explorer, Plan or task-reviewer.
+# Gemini's hook input carries the agent name under tool_input.agent_name (the
+# assumed key; subagent_type is the fallback) and no tool-use id, so 57d and
+# 57f cover both shapes. This port has no task-runner agent, so stride's 87j
+# has no counterpart. Driven against Group 55's stand-in API. Racing calls wait
+# on their own pids, never a bare `wait`, which would also wait on the server.
+echo ""
+echo "=== Test Group 57: W3333 step events ==="
+
+unset CLAUDE_SESSION_ID
+G57_DIR="$TMPDIR_TEST/w3333"
+mkdir -p "$G57_DIR"
+# A token-shaped value planted in every prompt field: it must never reach a
+# request, a log, a stamp or a marker.
+G57_TOK="stride_live_G57promptTOKEN7a2e"
+
+if ! command -v python3 > /dev/null 2>&1 || ! command -v curl > /dev/null 2>&1 \
+   || ! command -v jq > /dev/null 2>&1 || [ ! -f "${G55_DIR:-/nonexistent}/srv.py" ]; then
+  echo "  SKIP: Group 57: python3, curl, jq or Group 55's stand-in server missing"
+else
+  G55_SRV="$G57_DIR/srv"
+  G55_LOG="$G57_DIR/requests.log"
+  mkdir -p "$G55_SRV/api/tasks/4242"
+  python3 "$G55_DIR/srv.py" "$G55_SRV" "$G57_DIR/port" "$G55_LOG" > /dev/null 2>&1 &
+  G57_SRV_PID=$!
+  for _g57_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -s "$G57_DIR/port" ] && break
+    sleep 0.25
+  done
+  G55_API="http://127.0.0.1:$(cat "$G57_DIR/port" 2>/dev/null)"
+  G55_ACT="$G55_SRV/api/tasks/4242/activity"
+
+  # stride Group 86's fixtures, unchanged.
+  cat > "$G57_DIR/steps.json" <<'G57STEPS'
+{"completion_summary":"G86SUMSENTINEL",
+ "workflow_steps":[
+   {"name":"explorer","dispatched":false,"reason_code":"ran_inline","reason":"r"},
+   {"name":"planner","dispatched":false,"reason":"no code given"},
+   {"name":"implementation","dispatched":true,"duration_ms":5},
+   {"name":"reviewer","dispatched":false,"reason_code":"not_a_code","reason":"G86REASONSENTINEL"},
+   {"name":"after_doing","dispatched":false,"reason":"hook"},
+   {"name":"before_review","dispatched":false,"reason":"hook"},
+   {"name":"mystery","dispatched":false,"reason":"x"},
+   {"name":"explorer","dispatched":"false","reason":"not a boolean"},
+   "junk"]}
+G57STEPS
+  cat > "$G57_DIR/flow.json" <<'G57FLOW'
+{"workflow_steps":[
+   {"name":"explorer","dispatched":false,"reason_code":"ran_inline","reason":"r"},
+   {"name":"planner","dispatched":false,"reason":"no code given"},
+   {"name":"implementation","dispatched":true,"duration_ms":5},
+   {"name":"reviewer","dispatched":false,"reason":"G86REASONSENTINEL"},
+   {"name":"after_doing","dispatched":false,"reason":"hook"},
+   {"name":"before_review","dispatched":false,"reason":"hook"}]}
+G57FLOW
+  G57_SKIPS='{"step":"explorer","state":"skipped","reason_code":"ran_inline","reason":"r"},{"step":"planner","state":"skipped","reason":"no code given"},{"step":"reviewer","state":"skipped","reason":"G86REASONSENTINEL"}'
+  printf '%s' '{"workflow_steps":[{"name":"planner","dispatched":false,"reason":"q\"b\\n\nt\tc\u0001d\u007f/\u2028\u00e9"},{"name":"explorer","dispatched":false,"reason":"2026-12-17T10:00:00Z"}]}' > "$G57_DIR/canon.json"
+  G57_CANON=$(printf '{"step":"planner","state":"skipped","reason":"q\\"b\\\\n\\nt\\tc\\u0001d\\u007f/\342\200\250\303\251"},{"step":"explorer","state":"skipped","reason":"2026-12-17T10:00:00Z"}')
+  python3 -c 'import json; print(json.dumps({"workflow_steps":[{"name":"planner","dispatched":False,"reason":"\u00e9\U0001F600"*125},{"name":"explorer","dispatched":False,"reason":"a"*200},{"name":"reviewer","dispatched":False,"reason":"b"*201}]}))' > "$G57_DIR/long.json"
+  jq -nc '{workflow_steps: [range(0; 30) | {name: "planner", dispatched: false, reason: "r\(.)"}]}' > "$G57_DIR/many.json"
+
+  G57_CLIENT='"client":{"plugin":"stride-gemini","version":"'"$G55_VER"'"}'
+  G57_HEAD='{"claim_id":777,"events":['
+  G57_CLAIM_BODY="$G57_HEAD"'{"step":"claim","state":"finished"}],'"$G57_CLIENT"'}'
+  G57_DONE_BODY="$G57_HEAD"'{"step":"complete","state":"started"},'"$G57_SKIPS"'],'"$G57_CLIENT"'}'
+  G57_BARE_BODY="$G57_HEAD"'{"step":"complete","state":"started"}],'"$G57_CLIENT"'}'
+  # The completion call exactly as stride-completing-tasks writes it: the task
+  # id is a shell variable and the body is built by jq inside the command.
+  G57_CMD='curl -X PATCH "$STRIDE_API_URL/api/tasks/$TASK_ID/complete" -H "Authorization: Bearer $STRIDE_API_TOKEN" -H "Content-Type: application/json" -d "$(jq -n --slurpfile oc "$GEMINI_PROJECT_DIR/.stride/.outcomes-W4242.json" '"'"'{agent_name: "x", workflow_steps: $oc[0].workflow_steps}'"'"')" | tee "$GEMINI_PROJECT_DIR/.stride/.last-api-response.json"'
+  G57_ENV=""
+
+  # g57_proj <name> -> g55_proj's task 4242 / claim 777, with the claim's
+  # identifier cached and the completion's outcomes file written.
+  g57_proj() {
+    local _d
+    _d=$(g55_proj "57-$1")
+    printf "TASK_IDENTIFIER='W4242'\n" >> "$_d/.stride-env-cache"
+    cp "$G57_DIR/flow.json" "$_d/.stride/.outcomes-W4242.json"
+    printf '%s' "$_d"
+  }
+  # g57_noclaim <project> -- the cache names no claim id.
+  g57_noclaim() { grep -v '^TASK_CLAIM_ID=' "$1/.stride-env-cache" > "$1/.stride-env-cache.n"; mv "$1/.stride-env-cache.n" "$1/.stride-env-cache"; }
+  # g57_claim <project> [claim id] [script] [command] -- a claim's PostToolUse.
+  g57_claim() {
+    local _in _t0
+    _in=$(jq -nc --arg c "${4:-curl -sS -X POST $G55_API/api/tasks/claim -d @c.json | tee .stride/.last-api-response.json}" \
+      --arg r '{"data":{"id":4242,"identifier":"W4242","title":"t","status":"in_progress","complexity":"small","priority":"high"},"hook":{"name":"before_doing","env":{}},"claim_id":'"${2:-777}"'}' \
+      '{session_id:"s57",tool_input:{command:$c},tool_response:{stdout:$r}}')
+    _t0=$(g55_now_ms)
+    printf '%s' "$_in" | env $G57_ENV GEMINI_PROJECT_DIR="$1" bash "${3:-$HOOK_SCRIPT}" post > /dev/null 2>&1
+    G57_RC=$?
+    G57_MS=$(( $(g55_now_ms) - _t0 ))
+  }
+  # g57_complete <project> [command] [script] -- a completion's PreToolUse.
+  # Sets G57_RC, G57_MS and G57_N, the request count the moment it returned.
+  g57_complete() {
+    local _in _t0
+    _in=$(jq -nc --arg c "${2:-$G57_CMD}" '{session_id:"s57",tool_input:{command:$c}}')
+    _t0=$(g55_now_ms)
+    printf '%s' "$_in" | env $G57_ENV GEMINI_PROJECT_DIR="$1" bash "${3:-$HOOK_SCRIPT}" pre > /dev/null 2>&1
+    G57_RC=$?
+    G57_MS=$(( $(g55_now_ms) - _t0 ))
+    G57_N=$(g55_count)
+  }
+  # invoke_agent hook input whose prompt fields all carry the token.
+  g57_input() {
+    jq -nc --argjson t "$2" --arg id "${3:-}" --arg k "${4:-agent_name}" --arg tok "$G57_TOK" --arg ph "$1" '
+      {session_id: "s57", tool_name: "invoke_agent",
+       tool_input: ({message: ("G57PROMPTSENTINEL " + $tok), items: [{type: "text", text: $tok}],
+                     prompt: $tok, description: $tok} + {($k): $t})}
+      + (if $id == "" then {} else {tool_use_id: $id} end)
+      + (if $ph == "post" then {tool_response: ("G57OUTSENTINEL " + $tok)} else {} end)'
+  }
+  # g57_agent <project> <pre|post> <agent type JSON> [tool_use_id] [type key] [script]
+  g57_agent() {
+    g57_raw "$1" "$2" "$(g57_input "$2" "$3" "${4:-}" "${5:-agent_name}")" "${6:-$HOOK_SCRIPT}"
+  }
+  # g57_raw <project> <pre|post> <stdin text> [script]
+  g57_raw() {
+    local _ph=agent-step _t0
+    [ "$2" = "post" ] && _ph=agent-step-post
+    _t0=$(g55_now_ms)
+    G57_OUT=$(printf '%s' "$3" | env $G57_ENV GEMINI_PROJECT_DIR="$1" bash "${4:-$HOOK_SCRIPT}" "$_ph" 2>&1)
+    G57_RC=$?
+    G57_MS=$(( $(g55_now_ms) - _t0 ))
+  }
+  g57_stamps() { (cd "$1/.stride" && ls -a | grep -c '^\.agent-step\.' || :); }
+  g57_settle() { sleep 2.3; }
+
+  # --- 57c (matrix row 1): no hook step, reason codes and the 200 cut ---
+  # Unit rows first: they need no server. g57_fn runs a hook function with
+  # everything above the stdin read loaded.
+  G57_SRC=$(awk '/^INPUT=\$\(cat\)$/{exit} {print}' "$HOOK_SCRIPT")
+  # Its project holds a .stride.md, or the script would stop before the call.
+  mkdir -p "$G57_DIR/unit"; : > "$G57_DIR/unit/.stride.md"
+  g57_fn() {
+    local _g57_args=("$@")
+    ( set +u; set -- g57-unit; export GEMINI_PROJECT_DIR="$G57_DIR/unit"
+      eval "$G57_SRC" 2>/dev/null; "${_g57_args[@]}" ) 2>/dev/null
+  }
+  assert_eq "57c: stride-gemini: no hook step is ever sent, and reason_code and reason are checked and cut to 200 code points -- the skips" \
+    "$G57_SKIPS" "$(g57_fn stride_step_skipped_events "$G57_DIR/steps.json")"
+  assert_eq "57c: after_doing and before_review are never among them" "0" \
+    "$(g57_fn stride_step_skipped_events "$G57_DIR/steps.json" | grep -c 'after_doing\|before_review\|before_doing\|after_review')"
+  assert_eq "57c: jq's escaping is stride's canon" "$G57_CANON" \
+    "$(g57_fn stride_step_skipped_events "$G57_DIR/canon.json")"
+  _g57_long=$(g57_fn stride_step_skipped_events "$G57_DIR/long.json")
+  assert_eq "57c: reasons are cut to 200 code points" "200 200 200" \
+    "$(printf '[%s]' "$_g57_long" | jq -r 'map(.reason | length) | map(tostring) | join(" ")')"
+  assert_eq "57c: an exact 200 is sent whole and 201 is cut" "yes" \
+    "$(printf '[%s]' "$_g57_long" | jq -r 'if .[1].reason == ("a" * 200) and .[2].reason == ("b" * 200) then "yes" else "no" end')"
+  assert_eq "57c: at most 19 skips" "19" \
+    "$(printf '[%s]' "$(g57_fn stride_step_skipped_events "$G57_DIR/many.json")" | jq 'length')"
+  assert_eq "57c: the six reason codes are defined above the stride block" "6" \
+    "$(g57_fn eval 'printf "%s" "$STRIDE_STEP_REASON_CODES"' | jq 'length')"
+
+  # --- 57a (matrix row 0): claim finished, once, in the background ---
+  g55_reset
+  G57_D=$(g57_proj a); rm -f "$G57_D/.stride-env-cache"
+  g57_claim "$G57_D"
+  assert_eq "57a: stride-gemini: a successful claim posts claim finished once, in the background -- exit 0" "0" "$G57_RC"
+  assert_eq "57a: exactly one request" "1" "$(g55_wait 1 > /dev/null; sleep 0.3; g55_count)"
+  assert_eq "57a: to the task's activity route" "POST /api/tasks/4242/activity" "$(g55_last '.method + " " + .path')"
+  assert_eq "57a: claim finished with the claim id, no agent name" "$G57_CLAIM_BODY" "$(g55_last .body)"
+  assert_eq "57a: with the token, JSON and the heartbeat user agent" \
+    "Bearer $G55_TOKEN|application/json|curl/8.0 (stride-heartbeat)" "$(g55_last '.auth + "|" + .ctype + "|" + .ua')"
+  assert_eq "57a: the sent marker is left and the heartbeat stamp refreshed" "yes|yes" \
+    "$(g55_has "$G57_D/.stride/.step-sent.4242.777.claim")|$(g55_has "$G57_D/.stride/.heartbeat-last")"
+  g57_claim "$G57_D"
+  assert_eq "57a: the same claim answered again sends nothing more" "1" "$(g55_quiet)"
+  : > "$G57_D/.stride/.step-sent.4242.555.claim"
+  : > "$G57_D/.stride/.agent-step.9.9.explorer.x"
+  : > "$G57_D/.stride/.agent-step.4242.777.reviewer.k"
+  g57_claim "$G57_D"
+  assert_eq "57a: a claim removes every other claim's markers and stamps, keeping its own" "no|no|yes|yes" \
+    "$(g55_has "$G57_D/.stride/.step-sent.4242.555.claim")|$(g55_has "$G57_D/.stride/.agent-step.9.9.explorer.x")|$(g55_has "$G57_D/.stride/.agent-step.4242.777.reviewer.k")|$(g55_has "$G57_D/.stride/.step-sent.4242.777.claim")"
+  g55_reset
+  G57_D=$(g57_proj a-unproven); rm -f "$G57_D/.stride-env-cache"
+  g57_claim "$G57_D" 777 "$HOOK_SCRIPT" "curl -sS -X POST $G55_API/api/tasks/claim -d '{\"identifier\":\"W9999\"}' | tee .stride/.last-api-response.json"
+  g57_claim "$G57_D" null
+  assert_eq "57a: a claim that cannot prove its own task, or carries no claim id, sends nothing" "0" "$(g55_quiet)"
+  g55_reset; echo 5 > "$G55_ACT.sleep"
+  G57_D=$(g57_proj a2); rm -f "$G57_D/.stride-env-cache"
+  g57_claim "$G57_D"
+  assert_eq "57a: a hanging server never holds the claim hook" "0|yes" \
+    "$G57_RC|$([ "$G57_MS" -lt 2000 ] && echo yes || echo "no ($G57_MS ms)")"
+  rm -f "$G55_ACT.sleep"; g57_settle
+  g55_reset
+  G57_D=$(g57_proj a3); rm -f "$G57_D/.stride-env-cache"
+  g57_claim "$G57_D" & _g57_p1=$!; g57_claim "$G57_D" & _g57_p2=$!; g57_claim "$G57_D" & _g57_p3=$!; wait "$_g57_p1" "$_g57_p2" "$_g57_p3"
+  assert_eq "57a: three racing claims send one" "1" "$(g55_quiet)"
+
+  # --- 57b (matrix row 5): complete started and the skips, before the completion ---
+  g55_reset
+  G57_D=$(g57_proj b)
+  g57_complete "$G57_D"
+  assert_eq "57b: stride-gemini: a completion posts complete started and one skipped event per undispatched explorer, planner, implementation or reviewer step, before the completion request -- exit 0" "0" "$G57_RC"
+  assert_eq "57b: the request is in before the hook returns" "1" "$G57_N"
+  assert_eq "57b: complete started, then the skips in payload order" "$G57_DONE_BODY" "$(g55_last .body)"
+  assert_eq "57b: the sent marker is left" "yes" "$(g55_has "$G57_D/.stride/.step-sent.4242.777.complete")"
+  assert_eq "57b: the 0600 body file is removed" "" "$(cd "$G57_D/.stride" && ls -a | grep '^\.heartbeat-body\.' || :)"
+  g57_complete "$G57_D"
+  assert_eq "57b: a second completion call sends nothing more" "1" "$G57_N"
+  g55_reset
+  G57_D=$(g57_proj b-fail)
+  printf '## after_doing\n\n```bash\nexit 1\n```\n' > "$G57_D/.stride.md"
+  g57_complete "$G57_D"
+  assert_eq "57b: a failing after_doing blocks the call and sends nothing" "blocked|0" \
+    "$([ "$G57_RC" -ne 0 ] && echo blocked || echo "rc $G57_RC")|$(g55_quiet)"
+  g55_reset
+  G57_D=$(g57_proj b2); g57_noclaim "$G57_D"
+  printf "TASK_CLAIM_ID='777'\n" >> "$G57_D/.stride-env-cache"
+  grep -v '^TASK_IDENTIFIER=' "$G57_D/.stride-env-cache" > "$G57_D/c"; mv "$G57_D/c" "$G57_D/.stride-env-cache"
+  mv "$G57_D/.stride/.outcomes-W4242.json" "$G57_D/.stride/.outcomes-4242.json"
+  g57_complete "$G57_D"
+  assert_eq "57b: with no identifier the numeric stem is read" "1|$G57_DONE_BODY" "$G57_N|$(g55_last .body)"
+  g55_reset
+  G57_D=$(g57_proj b3)
+  g57_complete "$G57_D" "curl -sS -X PATCH \"$G55_API/api/tasks/4242/complete\" -d @x.json | tee .stride/.last-api-response.json"
+  assert_eq "57b: a literal matching task id sends" "1|$G57_DONE_BODY" "$G57_N|$(g55_last .body)"
+  g55_reset
+  G57_D=$(g57_proj b5); rm -f "$G57_D/.stride/.outcomes-W4242.json"
+  g57_complete "$G57_D"
+  assert_eq "57b: no outcomes file sends complete started alone" "1|$G57_BARE_BODY" "$G57_N|$(g55_last .body)"
+  g55_reset
+  G57_D=$(g57_proj b6); mv "$G57_D/.stride/.outcomes-W4242.json" "$G57_DIR/b6-real.json"
+  ln -s "$G57_DIR/b6-real.json" "$G57_D/.stride/.outcomes-W4242.json"
+  g57_complete "$G57_D"
+  assert_eq "57b: a symlinked outcomes file is not read" "1|$G57_BARE_BODY" "$G57_N|$(g55_last .body)"
+  g55_reset
+  G57_D=$(g57_proj b7)
+  g57_complete "$G57_D" "curl -sS -X PATCH \"$G55_API/api/tasks/9999/complete\" -d @x.json | tee .stride/.last-api-response.json"
+  _g57_r1=$G57_N
+  g57_complete "$G57_D" "curl -sS -X PATCH \"$G55_API/api/tasks/4242/mark_reviewed\" | tee .stride/.last-api-response.json"
+  _g57_r2=$G57_N
+  g57_complete "$G57_D" "curl -sS -X POST \"$G55_API/api/tasks/claim\" | tee .stride/.last-api-response.json"
+  _g57_r3=$G57_N
+  g57_complete "$G57_D" "curl -sS -X PATCH \"$G55_API/api/tasks/W4242/complete\" -d @x.json | tee .stride/.last-api-response.json"
+  _g57_r4=$G57_N
+  g57_complete "$G57_D" "curl -sS -X PATCH \"\$STRIDE_API_URL/api/tasks/\$OTHER_ID/complete\" -d @x.json | tee .stride/.last-api-response.json"
+  assert_eq "57b: another task id, mark_reviewed, a claim, an identifier or another variable send nothing" "0|0|0|0|0|0" \
+    "$_g57_r1|$_g57_r2|$_g57_r3|$_g57_r4|$G57_N|$(g55_quiet)"
+  g57_complete "$G57_D" "curl -sS -X PATCH \"\$STRIDE_API_URL/api/tasks/\${TASK_ID}/complete\" -d @x.json | tee .stride/.last-api-response.json"
+  assert_eq "57b: \${TASK_ID} sends" "1" "$G57_N"
+  g55_reset
+  jq -nc --arg c "$G57_CMD" '{session_id:"s57",tool_input:{command:$c},tool_response:{stdout:"{}"}}' \
+    | GEMINI_PROJECT_DIR="$(g57_proj b-post)" bash "$HOOK_SCRIPT" post > /dev/null 2>&1
+  assert_eq "57b: the completion's PostToolUse sends nothing" "0" "$(g55_quiet)"
+  g55_reset
+  G57_D=$(g57_proj b8)
+  g57_complete "$G57_D" & _g57_p1=$!; g57_complete "$G57_D" & _g57_p2=$!; g57_complete "$G57_D" & _g57_p3=$!; wait "$_g57_p1" "$_g57_p2" "$_g57_p3"
+  assert_eq "57b: three racing completions send one" "1" "$(g55_quiet)"
+
+  # --- 57d (matrix row 3): each mapped dispatch sends started then finished ---
+  for _g57_t in task-explorer:explorer task-reviewer:reviewer stride:task-explorer:explorer Plan:planner; do
+    _g57_type=${_g57_t%:*}; _g57_step=${_g57_t##*:}
+    g55_reset
+    G57_D=$(g57_proj "d-$_g57_step")
+    g57_agent "$G57_D" pre "\"$_g57_type\"" call_1
+    _g57_pre="$G57_RC|$G57_OUT"
+    g55_wait 1 > /dev/null
+    _g57_b1=$(g55_last .body)
+    _g57_st=$(g57_stamps "$G57_D")
+    sleep 0.05
+    g57_agent "$G57_D" post "\"$_g57_type\"" call_1
+    _g57_post="$G57_RC|$G57_OUT"
+    g55_wait 2 > /dev/null; sleep 0.2
+    assert_eq "57d: stride-gemini: each mapped dispatch sends started then finished with a duration_ms, and other types, no type and no claim send nothing -- $_g57_type: silent exits" \
+      "0||0|" "$_g57_pre|$_g57_post"
+    assert_eq "57d: $_g57_type: started" "$G57_HEAD{\"step\":\"$_g57_step\",\"state\":\"started\"}],$G57_CLIENT}" "$_g57_b1"
+    assert_eq "57d: $_g57_type: finished with a duration, keys in order, the stamp taken" \
+      "2|[\"step\",\"state\",\"duration_ms\"]|$_g57_step finished|yes|1|0" \
+      "$(g55_count)|$(g55_last '.body | fromjson | .events[0] | keys_unsorted | tojson')|$(g55_last '.body | fromjson | .events[0] | .step + " " + .state')|$(g55_last '.body | fromjson | .events[0].duration_ms | if type == "number" and . >= 0 then "yes" else "no" end')|$_g57_st|$(g57_stamps "$G57_D")"
+  done
+  g55_reset
+  G57_D=$(g57_proj d-sub)
+  g57_agent "$G57_D" pre '"stride:task-reviewer"' call_2 subagent_type
+  assert_eq "57d: subagent_type is read when agent_name is absent" "1|reviewer" \
+    "$(g55_wait 1)|$(g55_last '.body | fromjson | .events[0].step')"
+  g55_reset
+  G57_D=$(g57_proj d-both)
+  g57_raw "$G57_D" pre '{"tool_use_id":"call_3","tool_input":{"agent_name":"task-explorer","subagent_type":"task-reviewer"}}'
+  assert_eq "57d: agent_name wins over subagent_type" "1|explorer" \
+    "$(g55_wait 1)|$(g55_last '.body | fromjson | .events[0].step')"
+  g55_reset
+  G57_D=$(g57_proj d-none)
+  for _g57_bad in '"task-enricher"' '"explorer"' '"default"' '""' '"bad type!"' 'null' '42'; do
+    g57_agent "$G57_D" pre "$_g57_bad" call_4
+    g57_agent "$G57_D" post "$_g57_bad" call_4
+  done
+  g57_raw "$G57_D" pre '[1,2]'
+  g57_raw "$G57_D" pre ''
+  g57_raw "$G57_D" pre 'not json'
+  assert_eq "57d: other types, no type, a bad charset, a non-object or empty input send nothing and stamp nothing" \
+    "0|0|" "$(g55_quiet)|$(g57_stamps "$G57_D")|$G57_OUT"
+  for _g57_case in claim stopped completed auth; do
+    G57_D=$(g57_proj "d-$_g57_case")
+    case "$_g57_case" in
+      claim) rm -f "$G57_D/.stride-env-cache" ;;
+      stopped) printf '4242:777\n' > "$G57_D/.stride/.heartbeat-stopped" ;;
+      completed) printf '4242:777\n' > "$G57_D/.stride/.heartbeat-completed" ;;
+      auth) rm -f "$G57_D/.stride_auth.md" ;;
+    esac
+    g57_agent "$G57_D" pre '"task-explorer"' call_5
+    g57_agent "$G57_D" post '"task-explorer"' call_5
+    assert_eq "57d: no $_g57_case sends nothing and leaves no stamp" "0|0" "$(g55_quiet)|$(g57_stamps "$G57_D")"
+  done
+  g55_reset
+  G57_D=$(g57_proj d-lost)
+  g57_agent "$G57_D" post '"task-reviewer"' call_6
+  assert_eq "57d: a lost PreToolUse posts finished with no duration" \
+    "$G57_HEAD{\"step\":\"reviewer\",\"state\":\"finished\"}],$G57_CLIENT}" "$(g55_wait 1 > /dev/null; g55_last .body)"
+  for _g57_s in future:0 one:2147483647 long:none word:none link:none; do
+    g55_reset
+    G57_D=$(g57_proj "d-st-${_g57_s%%:*}")
+    _g57_f="$G57_D/.stride/.agent-step.4242.777.explorer.call_7"
+    case "${_g57_s%%:*}" in
+      future) printf '%s\n' "$(( $(g55_now_ms) + 600000 ))" > "$_g57_f" ;;
+      one) printf '1\n' > "$_g57_f" ;;
+      long) printf '1234567890123456\n' > "$_g57_f" ;;
+      word) printf 'abc\n' > "$_g57_f" ;;
+      link) printf '1\n' > "$G57_DIR/st-real"; ln -s "$G57_DIR/st-real" "$_g57_f" ;;
+    esac
+    g57_agent "$G57_D" post '"task-explorer"' call_7
+    assert_eq "57d: a ${_g57_s%%:*} start stamp gives duration ${_g57_s##*:}" "${_g57_s##*:}" \
+      "$(g55_wait 1 > /dev/null; g55_last '.body | fromjson | .events[0].duration_ms // "none" | tostring')"
+  done
+
+
+  # --- 57e: a dispatch prompt holding a token is never read, stored or sent ---
+  g55_reset; echo 500 > "$G55_ACT.status"
+  G57_D=$(g57_proj e)
+  g57_agent "$G57_D" pre '"task-reviewer"' call_8
+  g55_wait 1 > /dev/null
+  g57_agent "$G57_D" pre '"task-explorer"' call_9
+  g55_wait 2 > /dev/null; sleep 0.3
+  assert_eq "57e: stride-gemini: a dispatch prompt holding a token is never read, stored or sent -- requests" "0" \
+    "$(grep -c "$G57_TOK\|G57PROMPTSENTINEL\|G57OUTSENTINEL" "$G55_LOG")"
+  assert_eq "57e: nor in the log, a stamp or a marker under .stride/" "" \
+    "$(grep -rl "$G57_TOK\|G57PROMPTSENTINEL\|G57OUTSENTINEL" "$G57_D/.stride" 2>/dev/null || :)"
+  assert_contains "57e: the 500 was logged" "task=4242 step=reviewer http=500" "$(cat "$G57_D/.stride/heartbeat.log" 2>/dev/null)"
+  rm -f "$G55_ACT.status"
+  assert_eq "57e: the input readers name no prompt, message, items, description or tool_response field" "0" \
+    "$(sed -n '/^stride_agent_step_input()/,/^}/p' "$HOOK_SCRIPT" | grep -c '\.message\|\.items\|\.prompt\|\.description\|tool_response')"
+
+  # The body reaches curl from a 0600 file, never from its argv. Only the
+  # step posts' argv lines count: the after_doing capture's own upload is not
+  # this group's subject.
+  mkdir -p "$G57_DIR/bin"
+  printf '#!/bin/bash\nprintf "%%s\\n" "$*" >> "%s/argv.log"\nexec %s "$@"\n' "$G57_DIR" "$(command -v curl)" > "$G57_DIR/bin/curl"
+  chmod +x "$G57_DIR/bin/curl"
+  g55_reset
+  G57_D=$(g57_proj e); rm -f "$G57_D/.stride-env-cache"
+  G57_ENV="PATH=$G57_DIR/bin:$PATH"
+  g57_claim "$G57_D"; g55_wait 1 > /dev/null
+  g57_complete "$G57_D"
+  G57_ENV=""
+  assert_eq "57e: both posts went out through the logged curl" "2|yes" \
+    "$(g55_count)|$(grep -q 'step=\|activity' "$G57_DIR/argv.log" 2>/dev/null && echo yes || echo no)"
+  assert_eq "57e: no curl argv carries a body, the token or a reason" "0" \
+    "$(grep 'stride-heartbeat' "$G57_DIR/argv.log" 2>/dev/null | grep -c "claim_id\|$G55_TOKEN\|G86REASONSENTINEL" || :)"
+  assert_eq "57e: no step body carries the command or the token" "0" \
+    "$(jq -r '.body' "$G55_LOG" | grep -c "$G55_TOKEN\|slurpfile\|STRIDE_API" || :)"
+
+  # --- 57f (matrix row 4): parallel dispatches and review rounds report once each ---
+  g55_reset
+  G57_D=$(g57_proj f)
+  g57_agent "$G57_D" pre '"task-explorer"' call_a & _g57_p1=$!; g57_agent "$G57_D" pre '"task-explorer"' call_b & _g57_p2=$!; wait "$_g57_p1" "$_g57_p2"
+  g57_agent "$G57_D" post '"task-explorer"' call_a & _g57_p1=$!; g57_agent "$G57_D" post '"task-explorer"' call_b & _g57_p2=$!; wait "$_g57_p1" "$_g57_p2"
+  assert_eq "57f: stride-gemini: parallel dispatches and a second review round each report once -- two explorers" "4" "$(g55_wait 4 > /dev/null; g55_quiet)"
+  g55_reset
+  for _g57_r in r1 r2; do
+    g57_agent "$G57_D" pre '"task-reviewer"' "call_$_g57_r"; g57_agent "$G57_D" post '"task-reviewer"' "call_$_g57_r"
+  done
+  assert_eq "57f: two review rounds send four" "4" "$(g55_wait 4 > /dev/null; g55_quiet)"
+  g55_reset
+  g57_agent "$G57_D" pre '"task-reviewer"' call_r1
+  g57_agent "$G57_D" pre '"task-reviewer"' call_c & _g57_p1=$!; g57_agent "$G57_D" pre '"task-reviewer"' call_c & _g57_p2=$!; wait "$_g57_p1" "$_g57_p2"
+  assert_eq "57f: a repeated tool_use_id sends once, a reused one not again" "1" "$(g55_quiet)"
+  g55_reset
+  g57_agent "$G57_D" pre '"task-reviewer"'; g57_agent "$G57_D" post '"task-reviewer"'
+  g57_agent "$G57_D" pre '"task-reviewer"'; g57_agent "$G57_D" post '"task-reviewer"'
+  assert_eq "57f: with no tool_use_id each round posts" "4" "$(g55_wait 4 > /dev/null; g55_quiet)"
+  g57_agent "$G57_D" pre '"task-explorer"' call_lost
+  _g57_left=$(g55_has "$G57_D/.stride/.agent-step.4242.777.explorer.call_lost")
+  g57_claim "$G57_D" 778
+  assert_eq "57f: a dispatch that never returned leaves its stamp, and the next claim removes it" "yes|no" \
+    "$_g57_left|$(g55_has "$G57_D/.stride/.agent-step.4242.777.explorer.call_lost")"
+  g57_settle
+
+
+  # --- 57f (continued): a completion retried, and a new claim ---
+  g55_reset
+  G57_D=$(g57_proj f)
+  echo 422 > "$G55_ACT.status"
+  g57_complete "$G57_D"
+  rm -f "$G55_ACT.status"
+  g57_complete "$G57_D"
+  assert_eq "57f: stride-gemini: parallel dispatches and a second review round each report once -- a completion retried after a refusal sends once" \
+    "1" "$(g55_quiet)"
+  g55_reset
+  g57_claim "$G57_D" 778
+  g55_wait 1 > /dev/null
+  printf "TASK_IDENTIFIER='W4242'\n" >> "$G57_D/.stride-env-cache"
+  g57_complete "$G57_D"
+  assert_eq "57f: a new claim of the same task sends its own claim and complete" "2|778 778" \
+    "$(g55_quiet)|$(jq -r '.body | fromjson | .claim_id' "$G55_LOG" | tr '\n' ' ' | sed 's/ $//')"
+  assert_eq "57f: and the old claim's markers are gone" "no|no" \
+    "$(g55_has "$G57_D/.stride/.step-sent.4242.777.complete")|$(g55_has "$G57_D/.stride/.step-sent.4242.777.claim")"
+  g57_settle
+
+  # --- 57g (matrix row 2): opt-outs, a hanging, failing or 409 server ---
+  for _g57_off in 0 false off no; do
+    g55_reset
+    G57_D=$(g57_proj "g-$_g57_off"); rm -f "$G57_D/.stride-env-cache"
+    G57_ENV="STRIDE_LIVE_REPORTING=$_g57_off"
+    g57_claim "$G57_D"
+    printf "TASK_IDENTIFIER='W4242'\n" >> "$G57_D/.stride-env-cache"
+    g57_complete "$G57_D"
+    G57_ENV=""
+    assert_eq "57g: stride-gemini: each opt-out sends no step event, and a hanging or 409 server never slows or fails a tool call -- STRIDE_LIVE_REPORTING=$_g57_off" \
+      "0|no|no" "$(g55_quiet)|$(g55_has "$G57_D/.stride/.step-sent.4242.777.claim")|$(g55_has "$G57_D/.stride/.step-sent.4242.777.complete")"
+  done
+  g55_reset
+  G57_D=$(g57_proj g-file)
+  printf 'live_reporting: off\n\n## before_doing\n```bash\n```\n' > "$G57_D/.stride.md"
+  g57_complete "$G57_D"
+  rm -f "$G57_D/.stride-env-cache"; g57_claim "$G57_D"
+  assert_eq "57g: a live_reporting: off line sends nothing" "0" "$(g55_quiet)"
+  for _g57_case in stopped completed auth; do
+    g55_reset
+    G57_D=$(g57_proj "g-$_g57_case")
+    case "$_g57_case" in
+      stopped) printf '4242:777\n' > "$G57_D/.stride/.heartbeat-stopped" ;;
+      completed) printf '4242:777\n' > "$G57_D/.stride/.heartbeat-completed" ;;
+      auth) rm -f "$G57_D/.stride_auth.md" ;;
+    esac
+    g57_complete "$G57_D"
+    assert_eq "57g: a $_g57_case pair sends nothing" "0|0" "$G57_RC|$(g55_quiet)"
+  done
+  # The completion hook takes a few seconds of its own (the after_doing
+  # capture), so the bound is on what the step post adds to a baseline run.
+  g55_reset
+  G57_D=$(g57_proj g-base)
+  g57_complete "$G57_D"
+  _g57_base=$G57_MS
+  g55_reset; echo 5 > "$G55_ACT.sleep"
+  G57_D=$(g57_proj g-hang)
+  g57_complete "$G57_D"
+  assert_eq "57g: a hanging server never fails or holds the completion past 2 s" "0|yes" \
+    "$G57_RC|$([ $((G57_MS - _g57_base)) -lt 3000 ] && echo yes || echo "no ($G57_MS ms against $_g57_base ms)")"
+  assert_contains "57g: the timeout is logged without the body" "task=4242 step=complete http=000" \
+    "$(cat "$G57_D/.stride/heartbeat.log" 2>/dev/null)"
+  assert_eq "57g: and the log carries no body" "0" "$(grep -c 'G86REASONSENTINEL\|claim_id' "$G57_D/.stride/heartbeat.log" 2>/dev/null || :)"
+  rm -f "$G55_ACT.sleep"; g57_settle
+  g55_reset; echo 409 > "$G55_ACT.status"; printf '{"error":"claim_released"}' > "$G55_ACT.body"
+  G57_D=$(g57_proj g-409)
+  g57_complete "$G57_D"
+  assert_eq "57g: a 409 never fails the completion hook, and stops the pair" "0|4242:777" \
+    "$G57_RC|$(cat "$G57_D/.stride/.heartbeat-stopped" 2>/dev/null)"
+  rm -f "$G55_ACT.status" "$G55_ACT.body"
+  g55_reset; echo 500 > "$G55_ACT.status"
+  G57_D=$(g57_proj g-500)
+  g57_complete "$G57_D"
+  assert_contains "57g: a 500 is logged" "task=4242 step=complete http=500" "$(cat "$G57_D/.stride/heartbeat.log" 2>/dev/null)"
+  rm -f "$G55_ACT.status"
+
+  # --- 57h (matrix row 6): the request bytes match the stride reference ---
+  G57_REF="$SCRIPT_DIR/../../stride/hooks/stride-hook.sh"
+  g57_norm() { jq -r '.method + "|" + .path + "|" + .ctype + "|" + .ua + "|" + .auth + "|" + (.body | fromjson | del(.client) | tojson)' "$G55_LOG"; }
+  if [ ! -f "$G57_REF" ]; then
+    echo "  SKIP: 57h: ../stride/hooks/stride-hook.sh is not beside this checkout"
+  else
+    g57_norm() { jq -r '.method + "|" + .path + "|" + .ctype + "|" + .ua + "|" + .auth + "|" + (.body | fromjson | del(.client) | tojson)' "$G55_LOG"; }
+    # g57_refproj <name> -> the same project, laid out for the stride plugin.
+    g57_refproj() {
+      local _d
+      _d=$(g57_proj "$1")
+      printf "TASK_ID='4242'\nTASK_CLAIM_ID='777'\nAGENT_NAME='Claude Opus 5.5'\n" > "$_d/.stride-env-cache"
+      cp "$G57_DIR/flow.json" "$_d/p.json"
+      printf '%s' "$_d"
+    }
+    # Dispatches: stamp 1, so both clamp the duration to the same 2147483647.
+    g55_reset
+    G57_D=$(g57_refproj h-mine)
+    g57_agent "$G57_D" pre '"stride:task-explorer"' call_x; g55_wait 1 > /dev/null
+    printf '1\n' > "$G57_D/.stride/.agent-step.4242.777.explorer.call_x"
+    g57_agent "$G57_D" post '"stride:task-explorer"' call_x; g55_wait 2 > /dev/null
+    G57_MINE=$(g57_norm)
+    g55_reset
+    G57_D=$(g57_refproj h-ref)
+    g57_input pre '"stride:task-explorer"' call_x subagent_type | CLAUDE_PROJECT_DIR="$G57_D" bash "$G57_REF" agent-step > /dev/null 2>&1
+    g55_wait 1 > /dev/null
+    printf '1\n' > "$G57_D/.stride/.agent-step.4242.777.explorer.call_x"
+    g57_input post '"stride:task-explorer"' call_x subagent_type | CLAUDE_PROJECT_DIR="$G57_D" bash "$G57_REF" agent-step-post > /dev/null 2>&1
+    g55_wait 2 > /dev/null
+    G57_THEIRS=$(g57_norm)
+    assert_eq "57h: stride-gemini: the request bytes match the stride 1.97.0 reference -- a dispatch's started and finished" \
+      "$G57_THEIRS" "$G57_MINE"
+    g55_reset
+    G57_D=$(g57_proj h-ref)
+    cp "$G57_DIR/flow.json" "$G57_D/p.json"
+    (
+      # The hook runs without set -u; this harness runs with it.
+      set +u
+      set -- g57-ref
+      # Its definitions up to the phase dispatch.
+      eval "$(awk '/^if \[ "\$PHASE" = "heartbeat-post" \]/{exit} {print}' "$G57_REF")" > /dev/null 2>&1
+      PROJECT_DIR="$G57_D"; STRIDE_MD="$G57_D/.stride.md"; ENV_CACHE="$G57_D/.stride-env-cache"
+      STRIDE_STEP_REASON_CODES='["decision_matrix_skip","ran_inline","hook_body_empty","subsumed_by_task_spec","folded_into_prior_step","matrix_deviation"]'
+      stride_step_post_claim 4242 777
+      sleep 1
+      stride_step_post_complete 4242 "$G57_D/p.json"
+    ) > /dev/null 2>&1
+    g55_wait 2 > /dev/null
+    G57_THEIRS=$(g57_norm)
+    g55_reset
+    G57_D=$(g57_proj h-mine); rm -f "$G57_D/.stride-env-cache"
+    g57_claim "$G57_D"; g55_wait 1 > /dev/null
+    printf "TASK_IDENTIFIER='W4242'\n" >> "$G57_D/.stride-env-cache"
+    g57_complete "$G57_D"; g55_wait 2 > /dev/null
+    G57_MINE=$(g57_norm)
+    assert_eq "57h: stride-gemini: the request bytes match the stride 1.97.0 reference -- claim finished and complete started with the skips" \
+      "$G57_THEIRS" "$G57_MINE"
+    assert_eq "57h: and there were two" "2" "$(printf '%s\n' "$G57_MINE" | grep -c .)"
+    assert_eq "57h: both bodies carry this port's client" "stride-gemini|$G55_VER" \
+      "$(g55_last '.body | fromjson | .client.plugin + "|" + .client.version')"
+  fi
+  if command -v pwsh > /dev/null 2>&1; then
+    # The twin, run through bash so g57_claim and g57_complete can drive it.
+    printf '#!/bin/bash\nexec pwsh -NoProfile -File "%s/stride-hook.ps1" "$@"\n' "$SCRIPT_DIR" > "$G57_DIR/ps1.sh"
+    for _g57_fx in flow canon long many; do
+      g55_reset
+      G57_D=$(g57_proj "h-sh-$_g57_fx"); rm -f "$G57_D/.stride-env-cache"
+      cp "$G57_DIR/$_g57_fx.json" "$G57_D/.stride/.outcomes-W4242.json"
+      g57_claim "$G57_D"; g55_wait 1 > /dev/null
+      printf "TASK_IDENTIFIER='W4242'\n" >> "$G57_D/.stride-env-cache"
+      g57_complete "$G57_D"; g55_wait 2 > /dev/null
+      _g57_sh=$(jq -r '.method + "|" + .path + "|" + .ctype + "|" + .ua + "|" + .auth + "|" + .hex' "$G55_LOG")
+      g55_reset
+      G57_D=$(g57_proj "h-ps-$_g57_fx"); rm -f "$G57_D/.stride-env-cache"
+      cp "$G57_DIR/$_g57_fx.json" "$G57_D/.stride/.outcomes-W4242.json"
+      g57_claim "$G57_D" 777 "$G57_DIR/ps1.sh"
+      g55_wait 1 > /dev/null
+      printf "TASK_IDENTIFIER='W4242'\n" >> "$G57_D/.stride-env-cache"
+      g57_complete "$G57_D" "$G57_CMD" "$G57_DIR/ps1.sh"; g55_wait 2 > /dev/null
+      _g57_ps=$(jq -r '.method + "|" + .path + "|" + .ctype + "|" + .ua + "|" + .auth + "|" + .hex' "$G55_LOG")
+      assert_eq "57h: the PowerShell twin sends the same claim and complete bytes ($_g57_fx)" "$_g57_sh" "$_g57_ps"
+    done
+  else
+    echo "  SKIP: 57h twin parity: pwsh is not installed"
+  fi
+
+  # --- 57i: registration, docs and version ---
+  HOOKS_JSON="$SCRIPT_DIR/hooks.json"
+  assert_eq "57i: an invoke_agent entry in each event, 5000 ms, before the .* entry" \
+    "invoke_agent agent-step 5000 yes|invoke_agent agent-step-post 5000 yes" \
+    "$(jq -r '[(.hooks.BeforeTool, .hooks.AfterTool) as $e | ($e | map(.matcher) | index("invoke_agent")) as $i | ($e | map(.matcher) | index(".*")) as $j | $e[$i] | .matcher + " " + (.hooks[0].command | sub(".*stride-hook.sh "; "")) + " " + (.hooks[0].timeout | tostring) + " " + (if $i < $j then "yes" else "no" end)] | join("|")' "$HOOKS_JSON")"
+  assert_eq "57i: the run_shell_command entries stay first" "run_shell_command run_shell_command" \
+    "$(jq -r '[.hooks.BeforeTool[0].matcher, .hooks.AfterTool[0].matcher] | join(" ")' "$HOOKS_JSON")"
+  assert_eq "57i: the README has the step events, the agent-name argument and no task-runner" "3" \
+    "$(for _t in '### The step events' 'tool_input.agent_name' 'No task-runner.'; do
+         grep -qF -- "$_t" "$SCRIPT_DIR/../README.md" && echo y; done | wc -l | tr -d ' ')"
+  assert_contains "57i: SECURITY.md says the prompt is never read" "The prompt is never read." "$(cat "$SCRIPT_DIR/../SECURITY.md")"
+  assert_eq "57i: the CHANGELOG names W3333 with stride W3273 and W3274 once" "1" \
+    "$(grep -c 'W3333, a port of stride W3273 and W3274' "$SCRIPT_DIR/../CHANGELOG.md")"
+  assert_eq "57i: the CHANGELOG's top release is 1.60.0, matching gemini-extension.json" "1.60.0|1.60.0" \
+    "$(grep -m1 -o '^## \[[0-9.]*\]' "$SCRIPT_DIR/../CHANGELOG.md" | tr -d '#[] ')|$G55_VER"
+  assert_contains "57i: the completing skill writes the outcomes file" 'slurpfile oc "$GEMINI_PROJECT_DIR/.stride/.outcomes-<IDENTIFIER>.json"' \
+    "$(cat "$SCRIPT_DIR/../skills/stride-completing-tasks/SKILL.md")"
+
+  # --- 57j: break-it ---
+  G57_BROKEN="$G57_DIR/broken-complete.sh"
+  sed 's/^  gemini_step_post_complete "\$COMMAND" > \/dev\/null 2>&1 || :$/  :/' "$HOOK_SCRIPT" > "$G57_BROKEN"
+  g55_reset
+  G57_D=$(g57_proj j)
+  if cmp -s "$G57_BROKEN" "$HOOK_SCRIPT"; then G57_N=UNCHANGED; else g57_complete "$G57_D" "$G57_CMD" "$G57_BROKEN"; fi
+  assert_eq "57j: break-it -- without the pre-phase call a completion sends nothing" "0" "$G57_N"
+  G57_BROKEN="$G57_DIR/broken-mark.sh"
+  sed 's/^    stride_step_mark "\$_tid" "\$_cid" "\$_mark" || return 0$/    :/' "$HOOK_SCRIPT" > "$G57_BROKEN"
+  g55_reset
+  G57_D=$(g57_proj j2); rm -f "$G57_D/.stride-env-cache"
+  if cmp -s "$G57_BROKEN" "$HOOK_SCRIPT"; then _g57_bk=UNCHANGED; else
+    g57_claim "$G57_D" 777 "$G57_BROKEN" & _g57_p1=$!; g57_claim "$G57_D" 777 "$G57_BROKEN" & _g57_p2=$!; wait "$_g57_p1" "$_g57_p2"
+    _g57_bk=$(g55_quiet)
+  fi
+  assert_eq "57j: break-it -- without the sent marker two claims send two" "2" "$_g57_bk"
+  G57_BROKEN="$G57_DIR/broken-names.sh"
+  sed 's/^STRIDE_STEP_EVENT_NAMES=.*$/STRIDE_STEP_EVENT_NAMES='"'"'["explorer","planner","implementation","reviewer","after_doing"]'"'"'/' "$HOOK_SCRIPT" > "$G57_BROKEN"
+  g55_reset
+  G57_D=$(g57_proj j3)
+  if cmp -s "$G57_BROKEN" "$HOOK_SCRIPT"; then _g57_bk=UNCHANGED; else
+    g57_complete "$G57_D" "$G57_CMD" "$G57_BROKEN"; _g57_bk=$(g55_last '.body' | grep -c after_doing)
+  fi
+  assert_eq "57j: break-it -- with after_doing among the names a hook step goes out" "1" "$_g57_bk"
+
+  G57_BROKEN="$G57_DIR/broken-name.sh"
+  sed 's/^    task-explorer | stride:task-explorer) printf/    stride:task-explorer) printf/' "$HOOK_SCRIPT" > "$G57_BROKEN"
+  g55_reset
+  G57_D=$(g57_proj j4)
+  if cmp -s "$G57_BROKEN" "$HOOK_SCRIPT"; then _g57_bk=UNCHANGED; else g57_agent "$G57_D" pre '"task-explorer"' call_j "" agent_name "$G57_BROKEN"; _g57_bk=$(g55_quiet); fi
+  assert_eq "57j: break-it -- without the Gemini agent name a task-explorer dispatch sends nothing" "0" "$_g57_bk"
+  G57_BROKEN="$G57_DIR/broken-key.sh"
+  sed 's/(.tool_input.agent_name | type) == "string" then .tool_input.agent_name/false then null/' "$HOOK_SCRIPT" > "$G57_BROKEN"
+  g55_reset
+  G57_D=$(g57_proj j5)
+  if cmp -s "$G57_BROKEN" "$HOOK_SCRIPT"; then _g57_bk=UNCHANGED; else g57_agent "$G57_D" pre '"task-explorer"' "" "" agent_name "$G57_BROKEN"; _g57_bk=$(g55_quiet); fi
+  assert_eq "57j: break-it -- without the agent_name read an invoke_agent dispatch sends nothing" "0" "$_g57_bk"
+  G57_BROKEN="$G57_DIR/broken-claim.sh"
+  sed 's/^  stride_step_post_claim "\$_step_tid" "\$_step_cid" > \/dev\/null 2>&1 || :$/  :/' "$HOOK_SCRIPT" > "$G57_BROKEN"
+  g55_reset
+  G57_D=$(g57_proj j6); rm -f "$G57_D/.stride-env-cache"
+  if cmp -s "$G57_BROKEN" "$HOOK_SCRIPT"; then _g57_bk=UNCHANGED; else g57_claim "$G57_D" 777 "$G57_BROKEN"; _g57_bk=$(g55_quiet); fi
+  assert_eq "57j: break-it -- without the claim call a claim sends nothing" "0" "$_g57_bk"
+  G57_BROKEN="$G57_DIR/broken-symlink.sh"
+  sed 's/^      if \[ -f "\$_f" \] && \[ ! -L "\$_f" \]; then$/      if [ -f "$_f" ]; then/' "$HOOK_SCRIPT" > "$G57_BROKEN"
+  g55_reset
+  G57_D=$(g57_proj j7); mv "$G57_D/.stride/.outcomes-W4242.json" "$G57_DIR/j7-real.json"
+  ln -s "$G57_DIR/j7-real.json" "$G57_D/.stride/.outcomes-W4242.json"
+  if cmp -s "$G57_BROKEN" "$HOOK_SCRIPT"; then _g57_bk=UNCHANGED; else g57_complete "$G57_D" "$G57_CMD" "$G57_BROKEN"; _g57_bk=$(g55_last '.body' | grep -c G86REASONSENTINEL); fi
+  assert_eq "57j: break-it -- without the symlink check a linked outcomes file is read" "1" "$_g57_bk"
+
+  kill "$G57_SRV_PID" 2>/dev/null || :
+  wait "$G57_SRV_PID" 2>/dev/null || :
+fi
+
 
 # ============================================================
 # Summary

@@ -854,7 +854,7 @@ Call `PATCH /api/tasks/:id/complete` with ALL required fields:
 | `before_review_result` | object | `{exit_code, output, duration_ms}` |
 | `explorer_result` | object | `task-explorer` custom agent dispatch result or skip-form — see `stride-completing-tasks` for full shape and skip-reason enum |
 | `reviewer_result` | object | `task-reviewer` custom agent dispatch result or skip-form — see `stride-completing-tasks` for full shape and skip-reason enum |
-| `workflow_steps` | array | Six-entry telemetry array — see **Workflow Telemetry** section below |
+| `workflow_steps` | array | Six entries (**Workflow Telemetry** below). Write it to `.stride/.outcomes-<IDENTIFIER>.json` first: the curl reads it (`stride-completing-tasks`) |
 
 **Optional fields:**
 | Field | Type | Notes |

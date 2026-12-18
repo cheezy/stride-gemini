@@ -27,6 +27,18 @@
         ]
       },
       {
+        "matcher": "invoke_agent",
+        "hooks": [
+          {
+            "name": "stride-agent-step-post",
+            "type": "command",
+            "command": "${extensionPath}/hooks/stride-hook.sh agent-step-post",
+            "timeout": 5000,
+            "description": "Step events (port of stride W3274): posts explorer, planner or reviewer finished, with duration_ms, when that invoke_agent call returns. Reads only the agent name and tool-use id, never the prompt or tool_response. Prints nothing; always exits 0"
+          }
+        ]
+      },
+      {
         "matcher": ".*",
         "hooks": [
           {
@@ -61,6 +73,18 @@
             "command": "${extensionPath}/hooks/stride-skill-gate.sh",
             "timeout": 10000,
             "description": "Blocks direct activation of Stride sub-skills unless dispatched from inside stride-workflow"
+          }
+        ]
+      },
+      {
+        "matcher": "invoke_agent",
+        "hooks": [
+          {
+            "name": "stride-agent-step",
+            "type": "command",
+            "command": "${extensionPath}/hooks/stride-hook.sh agent-step",
+            "timeout": 5000,
+            "description": "Step events (port of stride W3274): posts explorer, planner or reviewer started when invoke_agent dispatches a mapped agent while a task is claimed. Reads only the agent name and tool-use id, never the prompt. Prints nothing; always exits 0"
           }
         ]
       },
