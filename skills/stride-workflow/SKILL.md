@@ -191,7 +191,7 @@ Without this marker the `BeforeTool(activate_skill)` hook will block your sub-sk
 
 **Call `GET /api/tasks/next?response_view=slim` to find the next available task.**
 
-The slim view is a short summary, not the task: `identifier`, `title`, `type`, `status`, `priority`, `complexity`, `dependencies` and a handful of other keys. A server too old to recognise the parameter ignores it and sends the whole task instead, which works just as well. Either way this answer only tells you which task is next; the copy to work from is the full body the Step 2 claim response returns, so do not review the task or judge whether it is sparse here.
+The slim view is a short summary, not the task: `identifier`, `title`, `type`, `status`, `priority`, `complexity`, `dependencies` and a handful of other keys. A server too old to recognise the parameter ignores it and sends the whole task instead; either serves. Either way this answer only tells you which task is next; the copy to work from is the full body the Step 2 claim response returns, so do not review the task or judge whether it is sparse here. Continuous mode adds `&exclude=` the skip list ([optional-continuous-mode.md](optional-continuous-mode.md) § The skip list).
 
 **Manual setup (no extension):** on that path you run `before_doing` yourself before the claim, so you need the body sooner. As soon as discovery names the task, fetch it with `GET /api/tasks/:id`, then apply Step 2's review and sparse-field check to that copy before you run the hook and claim.
 

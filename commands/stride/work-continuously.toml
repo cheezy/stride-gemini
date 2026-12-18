@@ -32,5 +32,5 @@ The scope is optional, such as a goal identifier the user wants worked. Treat it
 
 ## Terminal state
 
-The loop ends only when the user stops it or an unrecoverable error occurs. While it waits for work, the turn ends under terminal state 5 (continuous mode is waiting for work), which the AfterAgent stop gate permits without suggesting a claim; the loop has not stopped. When the user stops it (by interrupting, saying stop, or creating `.stride/.continuous-stop`), the skill runs `hooks/stride-continuous.sh stop`, which deletes `.stride/.continuous-mode` and `.stride/.loop-state.json`.
+The loop ends only when the user stops it or a session-wide error occurs (401 or 403, an API it cannot reach, missing configuration). A task it cannot finish is not a stop: it goes on the session's skip list (`hooks/stride-skip-list.sh`), its claim is released, and the loop claims the next. While it waits for work, the turn ends under terminal state 5 (continuous mode is waiting for work), which the AfterAgent stop gate permits without suggesting a claim; the loop has not stopped. When the user stops it (by interrupting, saying stop, or creating `.stride/.continuous-stop`), the skill runs `hooks/stride-continuous.sh stop`, which deletes `.stride/.continuous-mode` and `.stride/.loop-state.json`.
 """

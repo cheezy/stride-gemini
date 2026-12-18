@@ -12,6 +12,13 @@
 # `auth failed (<code>)` (3), `config missing` (4), `error (<code>)` (5),
 # `usage: ...` (2).
 #
+# Ready mode sends the session's skip list the same way (W3328, a port of
+# stride W3323): each poll re-reads it through stride-skip-list.ps1
+# (dot-sourced) and appends exclude=<IDENTIFIERS> after wait= when it holds
+# live entries; a 422 while exclude= was sent drops it for the rest of the
+# run, and an answer naming any skipped identifier (the whole live list, not
+# only the 50 exclude= carries) reads as "nothing yet".
+#
 # Ready mode long-polls the same way: wait=<N> (STRIDE_WAIT_LONG_POLL_S,
 # default 50, 0 turns it off, clamped to the window), a timeout of N plus
 # STRIDE_WAIT_MAX_TIME_S, and no sleep after a "nothing yet" answer that
@@ -32,6 +39,13 @@ $ProjectDir = $env:GEMINI_PROJECT_DIR
 if (-not $ProjectDir) { $ProjectDir = $env:CLAUDE_PROJECT_DIR }
 if (-not $ProjectDir) { $ProjectDir = (Get-Location).Path }
 $StrideDir = Join-Path $ProjectDir '.stride'
+$script:NoExclude = $false
+. (Join-Path $PSScriptRoot 'stride-skip-list.ps1')
+# The helper resolves its root by the same rule (GEMINI_PROJECT_DIR, else
+# CLAUDE_PROJECT_DIR, else the working directory); pin its file to this
+# script's root all the same, so the skip list always sits beside
+# .continuous-mode.
+$SkipFile = Join-Path $StrideDir '.session-skip'
 $StopFile = Join-Path $StrideDir '.continuous-stop'
 $Marker = Join-Path $StrideDir '.orchestrator_active'
 $Usage = 'usage: stride-wait.sh ready | review <task-id> <completed-at>'
@@ -240,6 +254,14 @@ function Invoke-Poll {
         $path = $PathQ + '&wait=' + $w
         $timeout = $script:MaxTime + $w
     }
+    $excl = ''
+    if ($Mode -eq 'ready' -and -not $script:NoExclude -and (Test-Path -LiteralPath $SkipFile -PathType Leaf)) {
+        $excl = [string](Format-SkipExclude)
+        # Identifiers and commas only, or nothing: a stray value must never
+        # reach the URL, where the server would answer it with a 422.
+        if ($excl -cnotmatch '\A[A-Za-z0-9,]*\z') { $excl = '' }
+        if ($excl) { $path = $path + '&exclude=' + $excl }
+    }
     $r = Invoke-StrideGet -Uri ($Api + $path) -TimeoutSec $timeout
     $script:LastCode = $r.Code
     $script:LongPolled = $r.LongPolled
@@ -250,10 +272,24 @@ function Invoke-Poll {
         if ($Mode -eq 'ready') { return 'none' }
         Exit-WithLine -Line "error ($c)" -Code 5
     }
+    if ($c -eq '422' -and $excl) {
+        $script:NoExclude = $true
+        [Console]::Error.WriteLine('stride-wait: the server refused exclude (422); polling without it')
+        return 'none'
+    }
     if ($c -notmatch '^2[0-9][0-9]$') { Exit-WithLine -Line "error ($c)" -Code 5 }
     if ($Mode -eq 'ready') {
         $id = Get-DataField -Body $r.Body -Key 'identifier'
-        if ($id -cmatch '\A[A-Za-z0-9_-]+\z') { Exit-WithLine -Line $id -Code 0 }
+        if ($id -cmatch '\A[A-Za-z0-9_-]+\z') {
+            # An older server ignores exclude=, and exclude= carries only the 50
+            # most recent: check the whole live list, so a skipped task is never
+            # printed before its recheck time.
+            if (Test-Path -LiteralPath $SkipFile -PathType Leaf) {
+                $up = $id.ToUpperInvariant()
+                foreach ($e in @(Get-SkipLive)) { if ($e.Id -ceq $up) { return 'none' } }
+            }
+            Exit-WithLine -Line $id -Code 0
+        }
         return 'none'
     }
     $status = Get-DataField -Body $r.Body -Key 'review_status'

@@ -63,12 +63,24 @@ trap cleanup EXIT
 # held claim BLOCKS. Every request is appended to requests.log.
 REQ_LOG="$TMP_ROOT/requests.log"
 cat > "$TMP_ROOT/server.py" << 'PY'
-import http.server, json, sys
+import http.server, json, os, sys
 log_path, port_path = sys.argv[1], sys.argv[2]
+ctl = os.path.dirname(log_path)
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         with open(log_path, "a") as f:
             f.write(self.path + "\n")
+        excl = ""
+        if "exclude=" in self.path:
+            excl = self.path.split("exclude=", 1)[1].split("&", 1)[0]
+        # Skip-list controls (W3328): `refuse-exclude` answers 422 to any
+        # exclude=, as a server that rejects it; `honour-exclude` answers the
+        # empty queue (404) when exclude= names W9001.
+        if self.path.startswith("/api/tasks/next") and excl and os.path.exists(os.path.join(ctl, "refuse-exclude")):
+            self.send_response(422); self.end_headers(); return
+        if self.path.startswith("/api/tasks/next") and "W9001" in excl.split(",") \
+                and os.path.exists(os.path.join(ctl, "honour-exclude")):
+            self.send_response(404); self.end_headers(); return
         if self.path.startswith("/api/tasks/next"):
             body = {"data": {"identifier": "W9001", "needs_review": False}}
         elif self.path.startswith("/api/tasks/W9000"):
@@ -106,6 +118,7 @@ SID="sess-A"
 new_project() {
   PROJ=$(mktemp -d "$TMP_ROOT/proj.XXXXXX")
   mkdir -p "$PROJ/.stride"
+  rm -f "$TMP_ROOT/refuse-exclude" "$TMP_ROOT/honour-exclude"
   # A FAKE token — never the real file.
   printf '# auth\n- **API URL:** `%s`\n- **API Token:** `stride_test_fake_token`\n' \
     "$API_URL" > "$PROJ/.stride_auth.md"
@@ -141,6 +154,8 @@ verdict() {
     esac
   elif [ "$3" = "0" ]; then
     case "$2" in
+      *"outside this session's skip list"*) printf 'skip-permit' ;;
+      *'no claimable task remains'*) printf 'no-task' ;;
       *'terminal state 5 '*) printf 'state5' ;;
       *'this stop is unsanctioned'*) printf 'unsanctioned' ;;
       *'terminal state'*) printf 'other-state' ;;
@@ -155,7 +170,8 @@ verdict() {
 # Sets SH_OUT/SH_ERR for extra assertions on the bash half. A payload session id
 # of `-` sends a payload with no session_id at all, so the gate falls back to
 # GEMINI_SESSION_ID (passed through as GATE_GEMINI_SID) and then
-# CLAUDE_SESSION_ID.
+# CLAUDE_SESSION_ID. GATE_GEMINI_PDIR, when set, is the hook's
+# GEMINI_PROJECT_DIR instead of the project (the payload cwd still wins).
 run_gate() {
   local label="$1" expected="$2" psid="${3:-$SID}" payload rc v
   if [ "$psid" = "-" ]; then
@@ -164,19 +180,23 @@ run_gate() {
     payload=$(printf '{"session_id":"%s","cwd":"%s","hook_event_name":"AfterAgent"}' "$psid" "$PROJ")
   fi
   : > "$REQ_LOG"
-  SH_OUT=$(printf '%s' "$payload" | GEMINI_SESSION_ID="${GATE_GEMINI_SID:-}" GEMINI_PROJECT_DIR="$PROJ" bash "$GATE_SH" 2> "$TMP_ROOT/sh.err")
+  SH_OUT=$(printf '%s' "$payload" | GEMINI_SESSION_ID="${GATE_GEMINI_SID:-}" GEMINI_PROJECT_DIR="${GATE_GEMINI_PDIR:-$PROJ}" bash "$GATE_SH" 2> "$TMP_ROOT/sh.err")
   rc=$?
   SH_ERR=$(cat "$TMP_ROOT/sh.err")
+  cp "$REQ_LOG" "$TMP_ROOT/sh.req"
+  : > "$TMP_ROOT/ps.req"
   v=$(verdict "$SH_OUT" "$SH_ERR" "$rc")
   assert_eq "$label [bash]" "$expected" "$v"
   if [ "$HAVE_PWSH" = "yes" ]; then
     # The block counter is per project; reset it so the second half sees the
     # same first refusal the bash half did.
     rm -f "$PROJ/.stride/.stop-gate-blocks"
+    : > "$REQ_LOG"
     local ps_out ps_err ps_rc
-    ps_out=$(printf '%s' "$payload" | GEMINI_SESSION_ID="${GATE_GEMINI_SID:-}" GEMINI_PROJECT_DIR="$PROJ" pwsh -NoProfile -File "$GATE_PS1" 2> "$TMP_ROOT/ps.err")
+    ps_out=$(printf '%s' "$payload" | GEMINI_SESSION_ID="${GATE_GEMINI_SID:-}" GEMINI_PROJECT_DIR="${GATE_GEMINI_PDIR:-$PROJ}" pwsh -NoProfile -File "$GATE_PS1" 2> "$TMP_ROOT/ps.err")
     ps_rc=$?
     ps_err=$(cat "$TMP_ROOT/ps.err")
+    cp "$REQ_LOG" "$TMP_ROOT/ps.req"
     assert_eq "$label [pwsh gives the same verdict]" "$v" "$(verdict "$ps_out" "$ps_err" "$ps_rc")"
   fi
 }
@@ -271,6 +291,105 @@ GATE_GEMINI_SID="sess-B" run_gate "no payload session_id: a GEMINI_SESSION_ID of
 # The payload's session_id outranks GEMINI_SESSION_ID.
 new_project; mode_file "$SID"; waiting "$SID" ready; completed
 GATE_GEMINI_SID="sess-B" run_gate "the payload session_id outranks GEMINI_SESSION_ID" state5
+
+echo "== The skip list (W3328, a port of stride W3323 and W3324) =="
+
+TAB=$(printf '\t')
+skip_line() {   # <session-id> <ID> <reason> <recheck>
+  printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$NOW" >> "$PROJ/.stride/.session-skip"
+}
+# req_check <label> <grep-pattern> — the bash half's requests, then the pwsh
+# half's when it ran, must each match the pattern (an ERE over the whole log).
+req_check() {
+  local label="$1" pat="$2"
+  if grep -Eq "$pat" "$TMP_ROOT/sh.req"; then pass "$label [bash]"; else fail "$label [bash] (log: $(tr '\n' ' ' < "$TMP_ROOT/sh.req"))"; fi
+  if [ "$HAVE_PWSH" = "yes" ]; then
+    if grep -Eq "$pat" "$TMP_ROOT/ps.req"; then pass "$label [pwsh]"; else fail "$label [pwsh] (log: $(tr '\n' ' ' < "$TMP_ROOT/ps.req"))"; fi
+  fi
+}
+no_exclude_check() {
+  local label="$1"
+  if ! grep -q 'exclude=' "$TMP_ROOT/sh.req"; then pass "$label [bash]"; else fail "$label [bash]"; fi
+  if [ "$HAVE_PWSH" = "yes" ]; then
+    if ! grep -q 'exclude=' "$TMP_ROOT/ps.req"; then pass "$label [pwsh]"; else fail "$label [pwsh]"; fi
+  fi
+}
+
+# a. The server ignores exclude= and names a skipped task: never named claimable.
+new_project; mode_file "$SID"; completed; skip_line "$SID" W9001 failed 0
+run_gate "a skipped task is never named claimable (server ignores exclude=)" skip-permit
+req_check "the gate sends the skip list as exclude=" '^/api/tasks/next\?response_view=slim&exclude=W9001$'
+case "$SH_OUT" in
+  *W9001*) fail "the skip permit does not name the skipped task" ;;
+  *) pass "the skip permit does not name the skipped task" ;;
+esac
+
+# b. The server honours exclude= and nothing else is Ready: an empty queue.
+new_project; mode_file "$SID"; completed; skip_line "$SID" W9001 failed 0
+: > "$TMP_ROOT/honour-exclude"
+run_gate "every Ready task skipped and the server honours exclude=: no claimable task" no-task
+
+# c. A server that refuses exclude= (422) is asked once more without it.
+new_project; mode_file "$SID"; completed; skip_line "$SID" W9001 failed 0
+: > "$TMP_ROOT/refuse-exclude"
+run_gate "a 422 to exclude= retries without it and still never names the skipped task" skip-permit
+assert_eq "a 422 to exclude=: exactly two requests [bash]" 2 "$(wc -l < "$TMP_ROOT/sh.req" | tr -d ' ')"
+req_check "a 422 to exclude=: the retry carries no exclude=" '^/api/tasks/next\?response_view=slim$'
+
+# d. A skip entry for some other task: exclude= is sent, the claimable task blocks.
+new_project; mode_file "$SID"; completed; skip_line "$SID" W9005 hook_blocked 0
+run_gate "a skip list without the next task still blocks on it" block-claimable
+req_check "the skip list without the next task is still sent as exclude=" 'exclude=W9005$'
+
+# e. Only another session's entries: today's request and today's block.
+new_project; mode_file "$SID"; completed; skip_line sess-B W9001 failed 0
+run_gate "another session's skip entries are ignored" block-claimable
+no_exclude_check "another session's skip entries send no exclude="
+
+# f. The mode file is another session's: the skip list is not read.
+new_project; mode_file sess-B; completed; skip_line "$SID" W9001 failed 0
+run_gate "a skip list under another session's mode file is not read" block-claimable
+no_exclude_check "a skip list under another session's mode file sends no exclude="
+
+# f2. The mode file and the skip entries are both another session's: neither
+# is this session's, so the list is not read even though they agree.
+new_project; mode_file sess-B; completed; skip_line sess-B W9001 failed 0
+run_gate "another session's mode file and skip list together are not read" block-claimable
+no_exclude_check "another session's mode file and skip list send no exclude="
+
+# g. Continuous mode off: a skip file left behind changes nothing.
+new_project; completed; skip_line "$SID" W9001 failed 0
+run_gate "with continuous mode off a leftover skip file changes nothing" block-claimable
+no_exclude_check "with continuous mode off no exclude= is sent"
+
+# h. A held claim outranks the skip list, and the held request is unchanged.
+new_project; mode_file "$SID"; held_claim; skip_line "$SID" W9000 failed 0
+run_gate "a held claim still blocks with a skip list present" block-held
+no_exclude_check "a held claim's request carries no exclude="
+
+# i. A recheck time that has passed: the task is offered again.
+new_project; mode_file "$SID"; completed; skip_line "$SID" W9001 waiting_external "$((NOW - 10))"
+run_gate "recheck time passes: the task is offered again" block-claimable
+no_exclude_check "recheck time passes: no exclude is sent"
+
+# j. The `unknown` session (the writers' id when the agent's shell has none).
+new_project; mode_file unknown; completed; skip_line unknown W9001 failed 0
+run_gate "an unknown-session mode file reads the unknown-session skip list" skip-permit unknown
+
+# k. No session_id in the AfterAgent payload: the gate falls back to
+# GEMINI_SESSION_ID, as terminal state 5 does.
+new_project; mode_file "$SID"; completed; skip_line "$SID" W9001 failed 0
+GATE_GEMINI_SID="$SID" run_gate "with no payload session_id, GEMINI_SESSION_ID decides the skip list" skip-permit -
+
+# l. The hook's own GEMINI_SESSION_ID differs from the payload's: the helper
+# is handed the mode file's id, so an inherited value cannot hide the list.
+new_project; mode_file "$SID"; completed; skip_line "$SID" W9001 failed 0
+GATE_GEMINI_SID=sess-B run_gate "an inherited GEMINI_SESSION_ID does not outrank the mode file's id" skip-permit
+
+# m. The hook's GEMINI_PROJECT_DIR points elsewhere: the gate reads the skip
+# list at the payload cwd, beside the mode file it read.
+new_project; mode_file "$SID"; completed; skip_line "$SID" W9001 failed 0
+GATE_GEMINI_PDIR="$TMP_ROOT" run_gate "an inherited GEMINI_PROJECT_DIR does not move the skip list" skip-permit
 
 echo
 echo "Passed: $PASS  Failed: $FAIL"

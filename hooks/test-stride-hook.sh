@@ -6552,12 +6552,16 @@ fi
 # Last moved for W3006's terminal state 5 (continuous mode is waiting) and the
 # pwsh 7 claim_expires_at DateTime fix. State 5 permits only this session's
 # own waiting record with no claim held; it adds no agent exemption, so the
-# W2467 record still holds.
+# W2467 record still holds. Moved again for W3328's skip list (a port of stride
+# W3324): the gate sends the session's skip list as exclude= and permits when
+# the answer names a skipped task. That is no agent exemption either — the
+# running-subagent permit of stride's W3324 is not carried — so the W2467
+# record still holds.
 G37_SH="$SCRIPT_DIR/stride-stop-gate.sh"
 G37_PS="$SCRIPT_DIR/stride-stop-gate.ps1"
 if command -v git >/dev/null 2>&1 && [ -f "$G37_SH" ] && [ -f "$G37_PS" ]; then
-  assert_eq "37g: stride-stop-gate.sh is unchanged" "eb8a0ace47902eb17c06443774a734ded077851a" "$(git hash-object "$G37_SH")"
-  assert_eq "37g: stride-stop-gate.ps1 is unchanged" "84f3fa12361370b1662f2fdabad1becda04a71a8" "$(git hash-object "$G37_PS")"
+  assert_eq "37g: stride-stop-gate.sh is unchanged" "01f4c4fdd7ee2cf3db80fff920cbedd992ad000f" "$(git hash-object "$G37_SH")"
+  assert_eq "37g: stride-stop-gate.ps1 is unchanged" "f0567179590d5965e6aaab05a61857996aa927ef" "$(git hash-object "$G37_PS")"
 else
   echo "  SKIP: Test Group 37 blob pins (git or a gate half not found)"
 fi
@@ -9575,7 +9579,7 @@ if [ -f "$G53_WF" ] && [ -f "$G53_CM" ]; then
   assert_contains "53b: Step 8 waits at an empty Ready column" 'Continuous mode waits at an empty Ready column.' "$(cat "$G53_WF")"
   assert_contains "53b: the marker is not cleared during a wait" 'When the workflow finally stops (never while continuous mode waits)' "$(cat "$G53_WF")"
   for G53_A in continuous-mode-opt-in wait-script-contract continuous-waiting-state; do
-    assert_eq "53c: anchor $G53_A appears exactly once" "1" "$(grep -c "<!-- canon:$G53_A v1 -->" "$G53_CM")"
+    assert_eq "53c: anchor $G53_A appears exactly once" "1" "$(grep -c "<!-- canon:$G53_A v2 -->" "$G53_CM")"
     assert_eq "53c: anchor $G53_A is absent from SKILL.md" "0" "$(grep -c "<!-- canon:$G53_A " "$G53_WF")"
   done
   assert_contains "53d: the doc states the 90 second window" '**The window is 90 seconds by default**' "$(cat "$G53_CM")"
@@ -9586,7 +9590,7 @@ if [ -f "$G53_WF" ] && [ -f "$G53_CM" ]; then
 else
   echo "  SKIP: Test Group 53 (skill files not found relative to the hooks directory)"
 fi
-for G53_S in stride-wait stride-continuous; do
+for G53_S in stride-wait stride-continuous stride-skip-list; do
   assert_eq "53e: hooks/$G53_S.sh is executable" "yes" "$([ -x "$G53_ROOT/hooks/$G53_S.sh" ] && echo yes || echo no)"
   assert_eq "53e: hooks/$G53_S.ps1 twin exists" "yes" "$([ -f "$G53_ROOT/hooks/$G53_S.ps1" ] && echo yes || echo no)"
 done
@@ -10650,8 +10654,8 @@ G56MD
   fi
 
   # --- 56l: the docs ---
-  assert_eq "56l: the CHANGELOG's top section names W3264 and stride W3261" "1" \
-    "$(awk '/^## \[/{n++} n == 1' "$SCRIPT_DIR/../CHANGELOG.md" | grep -c 'W3264.*W3261' | awk '{print ($1>0)?1:0}')"
+  assert_eq "56l: the CHANGELOG's 1.59.0 section names W3264 and stride W3261" "1" \
+    "$(awk '/^## \[/{f = ($0 ~ /^## \[1\.59\.0\]/)} f' "$SCRIPT_DIR/../CHANGELOG.md" | grep -c 'W3264.*W3261' | awk '{print ($1>0)?1:0}')"
   assert_contains "56l: the README names the signal route" "/api/agent_sessions/signal" "$(cat "$SCRIPT_DIR/../README.md")"
   assert_contains "56l: the README says no session id sends nothing" "no session id" "$(cat "$SCRIPT_DIR/../README.md")"
   assert_contains "56l: SECURITY.md names the key file" ".stride/.session-key" "$(cat "$SCRIPT_DIR/../SECURITY.md")"

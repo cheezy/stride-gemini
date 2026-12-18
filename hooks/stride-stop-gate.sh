@@ -4,12 +4,19 @@
 # Refuses to end a turn while work demonstrably remains. Blocks on EXACTLY two
 # conditions, which are MUTUALLY EXCLUSIVE — they are the two sides of one file
 # test, so at most one can apply and the gate makes at most ONE API call either
-# way. Everything else permits:
+# way but one: a server that refuses exclude= with a 422 is asked once more
+# without it (W3328). Everything else permits:
 #
 #   1. An unfollowed completion (W2144):
 #   the loop-state file exists
 #   AND its needs_review is the JSON boolean false
 #   AND GET <base>/api/tasks/next answers 200 with a claimable identifier
+#   AND (W3328, a port of stride W3324) that identifier is not on this
+#       session's skip list (.stride/.session-skip, read only through
+#       stride-skip-list.sh): in continuous mode its live entries go out as
+#       exclude=, and an answer naming one of them anyway permits as state 1,
+#       never a block. Stride's running-subagent permit is not carried: the
+#       AfterAgent input lists no agents and this port has no task runner.
 #
 #   2. A held claim (W2183):
 #   the loop-state file does NOT exist
@@ -190,6 +197,15 @@ if [ -z "$PROJECT_DIR" ]; then
   PROJECT_DIR="${GEMINI_PROJECT_DIR:-${CLAUDE_PROJECT_DIR:-.}}"
 fi
 LOOP_STATE_FILE="$PROJECT_DIR/.stride/.loop-state.json"
+# (W3328) The session's skip list, read only through stride-skip-list.sh, which
+# validates every identifier. A task on it is never named claimable here.
+SKIP_FILE="$PROJECT_DIR/.stride/.session-skip"
+# The helper sits beside this script. Parameter expansion, not dirname: nothing
+# at top level may run an external command it does not need.
+case "$0" in
+  */*) SKIP_HELPER="${0%/*}/stride-skip-list.sh" ;;
+  *) SKIP_HELPER="./stride-skip-list.sh" ;;
+esac
 BLOCK_COUNTER_FILE="$PROJECT_DIR/.stride/.stop-gate-blocks"
 # W2183. The held-claim condition's local evidence. This port already writes a
 # claim env cache carrying TASK_IDENTIFIER and TASK_STATUS, so nothing new is
@@ -531,11 +547,57 @@ else
   _req_url="$_api_base/api/tasks/next?response_view=slim"
 fi
 
+_next_base="$_req_url"
+
 # -s and 2>/dev/null together: no progress meter, and no curl error line
 # carrying the Authorization header can reach fd 2 either.
-_resp=$(curl -s --connect-timeout 3 --max-time 5 -w '\n%{http_code}' \
-  -H "Authorization: Bearer $_token" \
-  "$_req_url" 2>/dev/null || printf '')
+gate_get() {
+  curl -s --connect-timeout 3 --max-time 5 -w '\n%{http_code}' \
+    -H "Authorization: Bearer $_token" \
+    "$1" 2>/dev/null || printf ''
+}
+
+# (W3328, a port of stride W3324) In continuous mode the session's skip list
+# rides on the /next request as exclude=, exactly as the ready wait sends it:
+# only when the skip file exists, only the helper's own validated output, and
+# only identifiers and commas, or nothing. The entries are this session's when
+# .stride/.continuous-mode is ours — `unknown`, or the id this AfterAgent input
+# (else GEMINI_SESSION_ID, else CLAUDE_SESSION_ID) carries, the same rule as
+# terminal state 5 above — and the helper is asked for that file's id, the one
+# the agent's shell wrote both files with, and for this gate's root, the one
+# .continuous-mode was read from. Both go to the helper as the GEMINI_*
+# variables it reads first, so an inherited value cannot outrank them. No skip
+# file, or no continuous-mode file of ours, means the request and every answer
+# below are the ones this gate always made.
+_skip_sid=''
+_excl=''
+if [ "$GATE_MODE" != "held" ] && [ -f "$SKIP_FILE" ] && [ -f "$CONTINUOUS_MODE_FILE" ]; then
+  _sk_current=$(printf '%s' "$INPUT" | jq -r 'try (if (.session_id | type) == "string" then .session_id else "" end) catch ""' 2>/dev/null || printf '')
+  [ -n "$_sk_current" ] || _sk_current="${GEMINI_SESSION_ID:-}"
+  [ -n "$_sk_current" ] || _sk_current="${CLAUDE_SESSION_ID:-}"
+  _sk_mode_sid=$(jq -r 'try (if type == "object" and (.session_id | type) == "string"
+                               and (.session_id | test("\\A[A-Za-z0-9_-]+\\z")) then .session_id else "" end) catch ""' \
+    "$CONTINUOUS_MODE_FILE" 2>/dev/null || printf '')
+  if [ "$_sk_mode_sid" = "unknown" ]; then
+    _skip_sid=unknown
+  elif [ -n "$_sk_mode_sid" ] && [ "$_sk_mode_sid" = "$_sk_current" ]; then
+    _skip_sid="$_sk_mode_sid"
+  fi
+  if [ -n "$_skip_sid" ]; then
+    _excl=$(GEMINI_SESSION_ID="$_skip_sid" GEMINI_PROJECT_DIR="$PROJECT_DIR" bash "$SKIP_HELPER" exclude 2>/dev/null || printf '')
+    # Spelled out, not a range: a range matches by locale collation (W3328).
+    case "$_excl" in *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789,]*) _excl='' ;; esac
+  fi
+fi
+[ -z "$_excl" ] || _req_url="$_req_url&exclude=$_excl"
+
+_resp=$(gate_get "$_req_url")
+# A server that refuses exclude= (422) is asked once more without it; the
+# whole-list check below still keeps a skipped task from being named. This is
+# the one path with a second call.
+if [ -n "$_excl" ] && [ "${_resp##*$'\n'}" = "422" ]; then
+  _resp=$(gate_get "$_next_base")
+fi
 if [ -z "$_resp" ]; then
   permit "the API could not be reached, or the request timed out"
 fi
@@ -676,6 +738,20 @@ NEXT_IDENT=$(printf '%s' "$_body" \
   | jq -j -s 'try (if (.[0].data.identifier | type) == "string" then .[0].data.identifier else "" end) catch ""' \
     2>/dev/null; printf x)
 NEXT_IDENT="${NEXT_IDENT%x}"
+# (W3328) Never name a skipped task claimable. An older server ignores
+# exclude=, and exclude= carries only the 50 most recent entries, so the answer
+# is checked against the whole live list, as the ready wait checks it. A hit
+# means nothing claimable remains outside this session's skip list. Before the
+# re-block budget, so it spends none of it.
+if [ -n "$_skip_sid" ] && [ -n "$NEXT_IDENT" ]; then
+  _next_up=$(printf '%s' "$NEXT_IDENT" | tr '[:lower:]' '[:upper:]')
+  while read -r _sk _rest; do
+    [ -n "$_sk" ] && [ "$_sk" = "$_next_up" ] \
+      && permit "no claimable task remains outside this session's skip list"
+  done <<SKIPPED
+$(GEMINI_SESSION_ID="$_skip_sid" GEMINI_PROJECT_DIR="$PROJECT_DIR" bash "$SKIP_HELPER" list 2>/dev/null)
+SKIPPED
+fi
 COUNTER_KEY="$COMPLETED_IDENT"
 fi
 

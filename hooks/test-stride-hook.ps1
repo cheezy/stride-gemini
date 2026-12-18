@@ -4451,7 +4451,7 @@ if ((Test-Path -LiteralPath $g24Wf) -and (Test-Path -LiteralPath $g24Cm)) {
     Assert-Contains "53b: Step 8 waits at an empty Ready column" 'Continuous mode waits at an empty Ready column.' $g24WfText
     Assert-Contains "53b: the marker is not cleared during a wait" 'When the workflow finally stops (never while continuous mode waits)' $g24WfText
     foreach ($g24A in @('continuous-mode-opt-in', 'wait-script-contract', 'continuous-waiting-state')) {
-        Assert-Eq "53c: anchor $g24A appears exactly once" '1' ([string][regex]::Matches($g24CmText, [regex]::Escape("<!-- canon:$g24A v1 -->")).Count)
+        Assert-Eq "53c: anchor $g24A appears exactly once" '1' ([string][regex]::Matches($g24CmText, [regex]::Escape("<!-- canon:$g24A v2 -->")).Count)
         Assert-NotContains "53c: anchor $g24A is absent from SKILL.md" "<!-- canon:$g24A " $g24WfText
     }
     Assert-Contains "53d: the doc states the 90 second window" '**The window is 90 seconds by default**' $g24CmText
@@ -4462,7 +4462,7 @@ if ((Test-Path -LiteralPath $g24Wf) -and (Test-Path -LiteralPath $g24Cm)) {
 } else {
     Write-Host "  SKIP: Test Group 24 (skill files not found relative to the hooks directory)"
 }
-foreach ($g24S in @('stride-wait', 'stride-continuous')) {
+foreach ($g24S in @('stride-wait', 'stride-continuous', 'stride-skip-list')) {
     Assert-Eq "53e: hooks/$g24S.sh exists" 'True' ([string](Test-Path -LiteralPath (Join-Path $ScriptDir "$g24S.sh")))
     Assert-Eq "53e: hooks/$g24S.ps1 twin exists" 'True' ([string](Test-Path -LiteralPath (Join-Path $ScriptDir "$g24S.ps1")))
 }

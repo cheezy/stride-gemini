@@ -493,57 +493,140 @@ function ConvertTo-BodyText {
 # throws into the catch — which is a permit path anyway. The catch never prints
 # $_; .NET exception messages do not carry request headers, and nothing here
 # re-emits one.
-$httpCode = 0
-$body = ''
-try {
-    # -MaximumRedirection 0 is SECURITY-LOAD-BEARING, and it is also the only
-    # thing that keeps this branch in step with the bash half.
-    #   * Security: Invoke-WebRequest follows up to 5 redirects by default, and
-    #     Windows PowerShell 5.1 — the very platform the Windows shim exists to
-    #     serve, and the one environment never exercised — PRESERVES the
-    #     Authorization header across an automatic redirect (it has no
-    #     -PreserveAuthorizationOnRedirect and does not strip it the way pwsh
-    #     6+ does). A 30x from the configured API host would therefore forward
-    #     'Bearer <token>' to whatever host the Location names. This is the only
-    #     path on either half where the token could leave its origin.
-    #   * Parity: curl here carries no -L and never follows, so without this a
-    #     301 makes the bash half permit ("the API answered 301") while this
-    #     half followed it to a 200 and DENIED — a different branch for the same
-    #     input, the exact defect class this port keeps having to fix.
-    # With 0, a 3xx surfaces as a non-2xx and lands on the same permit path.
-    # ONE request, whichever condition is in play. In held mode the identifier
-    # came from a file this plugin's own hook wrote and has already passed the
-    # anchored identifier-grammar pattern, so it cannot carry a path segment, a
-    # query separator or whitespace into the URL. A field projection, not the
-    # whole document.
-    $reqUri = if ($GateMode -eq 'held') {
-        "$apiBase/api/tasks/$HeldIdent" + '?fields=status,claim_expires_at,completed_by_id'
-    } else {
-        # Slim summary, or the whole task from a server too old to know the
-        # parameter; only the status code and the identifier are read either way.
-        "$apiBase/api/tasks/next?response_view=slim"
-    }
-    $resp = Invoke-WebRequest -Uri $reqUri `
-        -Headers @{ Authorization = "Bearer $apiToken" } `
-        -Method Get -UseBasicParsing -TimeoutSec 5 -MaximumRedirection 0
-    $httpCode = [int]$resp.StatusCode
-    # Content is a Byte[] whenever the response carries no usable Content-Type
-    # (and always under -UseBasicParsing on some hosts), in which case a bare
-    # [string] cast renders it as space-separated byte NUMBERS - which then
-    # fails to parse as JSON and silently permits. The bash half reads the raw
-    # body text, so decode explicitly to match it.
-    $body = ConvertTo-BodyText -Raw $resp.Content
-} catch {
-    $httpCode = 0
+# Invoke-GateGet makes one request and returns its status and body as
+# @{ Code; Body }, Code 0 meaning no answer at all. A non-2xx throws into the
+# catch, where the status is recovered from the exception.
+function Invoke-GateGet {
+    param([string]$Uri)
+    $code = 0
+    $text = ''
     try {
-        $r = $_.Exception.Response
-        if (Test-HasProperty -Object $r -Name 'StatusCode') {
-            $httpCode = [int]$r.StatusCode
-        }
-    } catch { $httpCode = 0 }
-    if ($httpCode -eq 0) {
-        Invoke-Permit 'the API could not be reached, or the request timed out'
+        # -MaximumRedirection 0 is SECURITY-LOAD-BEARING, and it is also the only
+        # thing that keeps this branch in step with the bash half.
+        #   * Security: Invoke-WebRequest follows up to 5 redirects by default, and
+        #     Windows PowerShell 5.1 — the very platform the Windows shim exists to
+        #     serve, and the one environment never exercised — PRESERVES the
+        #     Authorization header across an automatic redirect (it has no
+        #     -PreserveAuthorizationOnRedirect and does not strip it the way pwsh
+        #     6+ does). A 30x from the configured API host would therefore forward
+        #     'Bearer <token>' to whatever host the Location names. This is the only
+        #     path on either half where the token could leave its origin.
+        #   * Parity: curl here carries no -L and never follows, so without this a
+        #     301 makes the bash half permit ("the API answered 301") while this
+        #     half followed it to a 200 and DENIED — a different branch for the same
+        #     input, the exact defect class this port keeps having to fix.
+        # With 0, a 3xx surfaces as a non-2xx and lands on the same permit path.
+        $resp = Invoke-WebRequest -Uri $Uri `
+            -Headers @{ Authorization = "Bearer $apiToken" } `
+            -Method Get -UseBasicParsing -TimeoutSec 5 -MaximumRedirection 0
+        $code = [int]$resp.StatusCode
+        # Content is a Byte[] whenever the response carries no usable Content-Type
+        # (and always under -UseBasicParsing on some hosts), in which case a bare
+        # [string] cast renders it as space-separated byte NUMBERS - which then
+        # fails to parse as JSON and silently permits. The bash half reads the raw
+        # body text, so decode explicitly to match it.
+        $text = ConvertTo-BodyText -Raw $resp.Content
+    } catch {
+        $code = 0
+        $text = ''
+        try {
+            $r = $_.Exception.Response
+            if (Test-HasProperty -Object $r -Name 'StatusCode') {
+                $code = [int]$r.StatusCode
+            }
+        } catch { $code = 0 }
     }
+    return @{ Code = $code; Body = $text }
+}
+
+# ONE request, whichever condition is in play. In held mode the identifier
+# came from a file this plugin's own hook wrote and has already passed the
+# anchored identifier-grammar pattern, so it cannot carry a path segment, a
+# query separator or whitespace into the URL. A field projection, not the
+# whole document.
+$reqUri = if ($GateMode -eq 'held') {
+    "$apiBase/api/tasks/$HeldIdent" + '?fields=status,claim_expires_at,completed_by_id'
+} else {
+    # Slim summary, or the whole task from a server too old to know the
+    # parameter; only the status code and the identifier are read either way.
+    "$apiBase/api/tasks/next?response_view=slim"
+}
+$nextBase = $reqUri
+
+# (W3328, a port of stride W3324) In continuous mode the session's skip list
+# rides on the /next request as exclude=, as the ready wait sends it: only
+# when the skip file exists, only the helper's validated output, and only
+# identifiers and commas, or nothing. The entries are this session's when
+# .stride/.continuous-mode is ours — `unknown`, or the id this AfterAgent input
+# (else GEMINI_SESSION_ID, else CLAUDE_SESSION_ID) carries, the same rule as
+# terminal state 5 above — and the helper is asked for that file's id, the one
+# the agent's shell wrote both files with. The helper is dot-sourced at script
+# scope (inside a function its functions would vanish on return) and pointed
+# at this gate's own file, so both halves read one list. No skip file, or no
+# continuous-mode file of ours, means the request and every answer below are
+# the ones this gate always made.
+$SkipFilePath = Join-Path $ProjectDir '.stride/.session-skip'
+$skipLoaded = $false
+$excl = ''
+if ($GateMode -ne 'held' -and (Test-Path -LiteralPath $SkipFilePath -PathType Leaf) -and
+    (Test-Path -LiteralPath $ContinuousModeFile -PathType Leaf)) {
+    $skCurrent = ''
+    if ($null -ne $parsedInput -and $parsedInput -is [PSCustomObject] -and
+        $parsedInput.PSObject.Properties.Match('session_id').Count -gt 0 -and
+        $parsedInput.session_id -is [string]) {
+        $skCurrent = [string]$parsedInput.session_id
+    }
+    if (-not $skCurrent) { $skCurrent = [string]$env:GEMINI_SESSION_ID }
+    if (-not $skCurrent) { $skCurrent = [string]$env:CLAUDE_SESSION_ID }
+    $skModeSid = ''
+    try {
+        $skModeRaw = (Get-Content -LiteralPath $ContinuousModeFile -Raw -ErrorAction Stop)
+        if ($skModeRaw -and $skModeRaw.TrimStart() -clike '{*') {
+            $skMode = $skModeRaw | ConvertFrom-Json
+            if ($null -ne $skMode -and $skMode -is [PSCustomObject] -and
+                $skMode.PSObject.Properties.Match('session_id').Count -gt 0 -and
+                $skMode.session_id -is [string] -and
+                ([string]$skMode.session_id -cmatch '\A[A-Za-z0-9_-]+\z')) {
+                $skModeSid = [string]$skMode.session_id
+            }
+        }
+    } catch {
+        $skModeSid = ''
+    }
+    $skipSid = ''
+    if ($skModeSid -ceq 'unknown') {
+        $skipSid = 'unknown'
+    } elseif ($skModeSid -and ($skModeSid -ceq $skCurrent)) {
+        $skipSid = $skModeSid
+    }
+    if ($skipSid) {
+        try {
+            . (Join-Path $PSScriptRoot 'stride-skip-list.ps1')
+            $SkipFile = $SkipFilePath
+            # The hook process's own copy of the variable the helper reads
+            # first, so an inherited value cannot outrank the mode file's id.
+            $env:GEMINI_SESSION_ID = $skipSid
+            $skipLoaded = $true
+            $excl = [string](Format-SkipExclude)
+        } catch {
+            $excl = ''
+        }
+        if ($excl -cnotmatch '\A[A-Za-z0-9,]*\z') { $excl = '' }
+    }
+}
+if ($excl) { $reqUri = $reqUri + '&exclude=' + $excl }
+
+$gate = Invoke-GateGet -Uri $reqUri
+# A server that refuses exclude= (422) is asked once more without it; the
+# whole-list check below still keeps a skipped task from being named. This is
+# the one path with a second call.
+if ($excl -and $gate.Code -eq 422) {
+    $gate = Invoke-GateGet -Uri $nextBase
+}
+$httpCode = $gate.Code
+$body = $gate.Body
+if ($httpCode -eq 0) {
+    Invoke-Permit 'the API could not be reached, or the request timed out'
 }
 
 if ($httpCode -ne 200) {
@@ -664,6 +747,20 @@ if (-not (Test-IdentifierShaped -Value $nextIdent)) {
     Invoke-Permit 'the next task identifier is not identifier-shaped'
 }
 if ($nextIdent.Length -gt 64) { Invoke-Permit 'the next task identifier is longer than 64 characters' }
+# (W3328) Never name a skipped task claimable. An older server ignores
+# exclude=, and exclude= carries only the 50 most recent entries, so the answer
+# is checked against the whole live list, as the ready wait checks it. Before
+# the re-block budget, so it spends none of it.
+if ($skipLoaded) {
+    $nextUp = $nextIdent.ToUpperInvariant()
+    $skipHit = $false
+    try {
+        foreach ($skipEntry in @(Get-SkipLive)) { if ($skipEntry.Id -ceq $nextUp) { $skipHit = $true } }
+    } catch {
+        $skipHit = $false
+    }
+    if ($skipHit) { Invoke-Permit "no claimable task remains outside this session's skip list" }
+}
 $CounterKey = $completedIdent
 }
 
