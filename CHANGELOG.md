@@ -23,6 +23,21 @@ The audit also found **zero** GitHub releases without a matching tag, so the rec
 
 ## [Unreleased]
 
+## [1.61.0] - 2026-12-22
+
+Hook outcomes, a port of stride W3280 (W3284). The step events shipped in 1.60.0.
+
+### Added
+
+- While a task is claimed, `## after_doing` (before a completion) and `## before_review` (after a `needs_review` completion) post `started`, then `finished` or `failed`, with `attempt` and `duration_ms`, in both `stride-hook.sh` and `stride-hook.ps1`.
+- A failed outcome sends the failing command as `failed_command`, cut to at most 200 characters; hook output is never sent.
+- A command still running 290 seconds into the hook is reported `failed` with `reason_code: timed_out`. A deliberate difference from stride: Gemini has no section budget, so nothing is stopped or skipped.
+
+### Changed
+
+- The shared heartbeat and step-post block is stride 1.99.0's: the foreground activity posts of one hook run share one 2-second budget.
+- A failing `## after_doing` now posts its hook outcome.
+
 ## [1.60.0] - 2026-12-18
 
 ### Added

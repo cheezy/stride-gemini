@@ -10977,8 +10977,10 @@ G57FLOW
   G57_D=$(g57_proj b-fail)
   printf '## after_doing\n\n```bash\nexit 1\n```\n' > "$G57_D/.stride.md"
   g57_complete "$G57_D"
-  assert_eq "57b: a failing after_doing blocks the call and sends nothing" "blocked|0" \
-    "$([ "$G57_RC" -ne 0 ] && echo blocked || echo "rc $G57_RC")|$(g55_quiet)"
+  # (W3284) The hook itself now reports its outcome; no step event goes out.
+  assert_eq "57b: a failing after_doing blocks the call and sends only the hook outcome" \
+    "blocked|after_doing:started after_doing:failed" \
+    "$([ "$G57_RC" -ne 0 ] && echo blocked || echo "rc $G57_RC")|$(jq -r '.body | fromjson | .events[] | .step + ":" + .state' "$G55_LOG" | tr '\n' ' ' | sed 's/ $//')"
   g55_reset
   G57_D=$(g57_proj b2); g57_noclaim "$G57_D"
   printf "TASK_CLAIM_ID='777'\n" >> "$G57_D/.stride-env-cache"
@@ -11336,7 +11338,7 @@ G57FLOW
   assert_contains "57i: SECURITY.md says the prompt is never read" "The prompt is never read." "$(cat "$SCRIPT_DIR/../SECURITY.md")"
   assert_eq "57i: the CHANGELOG names W3333 with stride W3273 and W3274 once" "1" \
     "$(grep -c 'W3333, a port of stride W3273 and W3274' "$SCRIPT_DIR/../CHANGELOG.md")"
-  assert_eq "57i: the CHANGELOG's top release is 1.60.0, matching gemini-extension.json" "1.60.0|1.60.0" \
+  assert_eq "57i: the CHANGELOG's top release is 1.61.0, matching gemini-extension.json" "1.61.0|1.61.0" \
     "$(grep -m1 -o '^## \[[0-9.]*\]' "$SCRIPT_DIR/../CHANGELOG.md" | tr -d '#[] ')|$G55_VER"
   assert_contains "57i: the completing skill writes the outcomes file" 'slurpfile oc "$GEMINI_PROJECT_DIR/.stride/.outcomes-<IDENTIFIER>.json"' \
     "$(cat "$SCRIPT_DIR/../skills/stride-completing-tasks/SKILL.md")"
@@ -11394,6 +11396,231 @@ G57FLOW
 
   kill "$G57_SRV_PID" 2>/dev/null || :
   wait "$G57_SRV_PID" 2>/dev/null || :
+fi
+
+
+# ============================================================
+# Test Group 58: W3284 -- the hook outcomes
+# (a port of stride W3280)
+# ============================================================
+# While a task is claimed, ## after_doing (BeforeTool of a completion) and, on a
+# needs_review completion, ## before_review (AfterTool) report started and then
+# finished or failed with a duration; a command that outlasts the deadline is
+# reported timed_out without being stopped. Driven against Group 55's stand-in
+# API with Group 57's projects. Racing calls wait on their own pids.
+echo ""
+echo "=== Test Group 58: W3284 hook outcomes ==="
+
+unset STRIDE_HOOK_TIMEOUT_OVERRIDE
+G58_DIR="$TMPDIR_TEST/w3284"
+mkdir -p "$G58_DIR"
+
+if ! command -v python3 > /dev/null 2>&1 || ! command -v curl > /dev/null 2>&1 \
+   || ! command -v jq > /dev/null 2>&1 || [ ! -f "${G55_DIR:-/nonexistent}/srv.py" ]; then
+  echo "  SKIP: Group 58: python3, curl, jq or Group 55's stand-in server missing"
+else
+  G55_SRV="$G58_DIR/srv"
+  G55_LOG="$G58_DIR/requests.log"
+  mkdir -p "$G55_SRV/api/tasks/4242"
+  python3 "$G55_DIR/srv.py" "$G55_SRV" "$G58_DIR/port" "$G55_LOG" > /dev/null 2>&1 &
+  G58_SRV_PID=$!
+  for _g58_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -s "$G58_DIR/port" ] && break
+    sleep 0.25
+  done
+  G55_API="http://127.0.0.1:$(cat "$G58_DIR/port" 2>/dev/null)"
+  G55_ACT="$G55_SRV/api/tasks/4242/activity"
+  G57_ENV=""
+
+  # g58_proj <name> <after_doing lines> [before_review lines]
+  g58_proj() {
+    local _d
+    _d=$(g57_proj "58-$1")
+    printf '## after_doing\n```bash\n%s\n```\n\n## before_review\n```bash\n%s\n```\n' \
+      "$2" "${3:-echo reviewed}" > "$_d/.stride.md"
+    printf '%s' "$_d"
+  }
+  # g58_events -> every outcome event posted, one per line, duration_ms as N.
+  g58_events() {
+    [ -f "$G55_LOG" ] || return 0
+    jq -r '.body | fromjson | .events[] | select(.step == "after_doing" or .step == "before_review") | tojson' "$G55_LOG" \
+      | sed 's/"duration_ms":[0-9][0-9]*/"duration_ms":N/'
+  }
+  g58_bodies() { [ -f "$G55_LOG" ] && jq -r .body "$G55_LOG"; }
+  # g58_pre <project> [script] -> G57_RC, G57_MS, G58_OUT (stdout)
+  g58_pre() {
+    local _in _t0
+    _in=$(jq -nc --arg c "$G57_CMD" '{session_id:"s58",tool_input:{command:$c}}')
+    _t0=$(g55_now_ms)
+    G58_OUT=$(printf '%s' "$_in" | env $G57_ENV GEMINI_PROJECT_DIR="$1" bash "${2:-$HOOK_SCRIPT}" pre 2>/dev/null)
+    G57_RC=$?
+    G57_MS=$(( $(g55_now_ms) - _t0 ))
+  }
+  # g58_post <project> <needs_review> [script] -- the completion's AfterTool.
+  g58_post() {
+    jq -nc --arg c "curl -sS -X PATCH $G55_API/api/tasks/4242/complete -d @p.json" \
+      --arg r '{"data":{"id":4242,"identifier":"W4242","needs_review":'"$2"',"status":"in_progress"},"hooks":[]}' \
+      '{session_id:"s58",tool_input:{command:$c},tool_response:{stdout:$r}}' \
+      | GEMINI_PROJECT_DIR="$1" bash "${3:-$HOOK_SCRIPT}" post > /dev/null 2>&1
+  }
+  g58_ev() { printf '{"step":"%s","state":"%s","attempt":%s%s}' "$1" "$2" "$3" "${4:-}"; }
+  G58_DUR=',"duration_ms":N'
+
+  # --- 58a (matrix row 0): started then finished, no output anywhere ---
+  g55_reset
+  G58_D=$(g58_proj a 'echo G58OUTPUT-$((40+2))')
+  g58_pre "$G58_D"
+  assert_eq "58a: a passing after_doing exits 0" "0" "$G57_RC"
+  assert_eq "58a: started then finished with a duration" \
+    "$(g58_ev after_doing started 1)
+$(g58_ev after_doing finished 1 "$G58_DUR")" "$(g58_events)"
+  assert_eq "58a: both arrive before complete started" "after_doing after_doing complete" \
+    "$(jq -r '.body | fromjson | .events[0].step' "$G55_LOG" | tr '\n' ' ' | sed 's/ $//')"
+  assert_eq "58a: no request carries hook output" "0" "$(g58_bodies | grep -c 'G58OUTPUT')"
+  assert_eq "58a: stdout is still the one success document" "success" "$(printf '%s' "$G58_OUT" | jq -r .status)"
+  g55_reset
+  g58_pre "$G58_D"
+  assert_eq "58a: a retried hook posts the next attempt" \
+    "$(g58_ev after_doing started 2)
+$(g58_ev after_doing finished 2 "$G58_DUR")" "$(g58_events)"
+  g58_claimless=$G58_D
+  g57_claim "$g58_claimless" 778
+  assert_eq "58a: a new claim prunes the old attempt files" "0" \
+    "$(cd "$G58_D/.stride" && ls -a | grep -c '^\.hook-attempt\.4242\.777\.' || :)"
+
+  # --- 58b (matrix row 0): a failing command ---
+  g55_reset
+  G58_D=$(g58_proj b 'echo one
+echo G58OUTPUT-$((40+2)); false')
+  g58_pre "$G58_D"
+  assert_eq "58b: a failing after_doing still exits 2" "2" "$G57_RC"
+  assert_eq "58b: started then failed with the command" \
+    "$(g58_ev after_doing started 1)
+$(g58_ev after_doing failed 1 "$G58_DUR"',"failed_command":"echo G58OUTPUT-$((40+2)); false"')" "$(g58_events)"
+  assert_eq "58b: no request carries hook output" "0" "$(g58_bodies | grep -c 'G58OUTPUT-42')"
+  g55_reset
+  G58_D=$(g58_proj b2 'exit 1')
+  g58_pre "$G58_D"
+  assert_eq "58b: a line that exits the hook is still reported failed" \
+    "1|$(g58_ev after_doing started 1)
+$(g58_ev after_doing failed 1 "$G58_DUR"',"failed_command":"exit 1"')" "$G57_RC|$(g58_events)"
+  g55_reset
+  G58_LONG="false $(printf 'abcd %.0s' $(seq 1 38))abcdefghijklmnop"
+  G58_D=$(g58_proj b3 "$G58_LONG")
+  g58_pre "$G58_D"
+  _g58_fc=$(jq -r '.body | fromjson | .events[0] | select(.state == "failed") | .failed_command' "$G55_LOG")
+  assert_eq "58b: failed_command is cut to at most 200 characters at a word" \
+    "false $(printf 'abcd %.0s' $(seq 1 38))" "$_g58_fc "
+
+  # --- 58c (matrix row 4): two runs at once keep their attempts apart ---
+  g55_reset
+  G58_D=$(g58_proj c 'true')
+  g58_pre "$G58_D" & _g58_p1=$!; g58_pre "$G58_D" & _g58_p2=$!; wait "$_g58_p1" "$_g58_p2"
+  assert_eq "58c: two outcome posts at once take attempts 1 and 2" "1 1 2 2" \
+    "$(jq -r '.body | fromjson | .events[] | select(.step == "after_doing") | .attempt' "$G55_LOG" | sort | tr '\n' ' ' | sed 's/ $//')"
+
+  # --- 58d: before_review only while the task waits for review ---
+  g55_reset
+  G58_D=$(g58_proj d 'true')
+  g58_post "$G58_D" true
+  assert_eq "58d: a needs_review completion reports before_review" \
+    "$(g58_ev before_review started 1)
+$(g58_ev before_review finished 1 "$G58_DUR")" "$(g58_events)"
+  g55_reset
+  G58_D=$(g58_proj d2 'true')
+  g58_post "$G58_D" false
+  assert_eq "58d: a no-review completion reports nothing" "0" "$(g55_quiet)"
+  g55_reset
+  G58_D=$(g58_proj d3 'true')
+  printf '409' > "$G55_ACT.status"; printf '{"error":"claim_released"}' > "$G55_ACT.body"
+  g58_post "$G58_D" true
+  assert_eq "58d: a before_review 409 leaves no stop notice" "no" "$(g55_has "$G58_D/.stride/.heartbeat-notice")"
+
+  # --- 58e (matrix row 5): a 409 gives the stop message once ---
+  g55_reset
+  G58_D=$(g58_proj e 'true')
+  printf '409' > "$G55_ACT.status"; printf '{"error":"claim_released"}' > "$G55_ACT.body"
+  g58_pre "$G58_D"
+  assert_eq "58e: after a 409 nothing more is posted" "0|1" "$G57_RC|$(g55_count)"
+  g55_run "$G58_D" heartbeat-post
+  assert_eq "58e: the next tool call gets the stop message" "$G55_STOP_JSON" "$G55_OUT"
+  g55_run "$G58_D" heartbeat-post
+  assert_eq "58e: once" "" "$G55_OUT"
+
+  # --- 58f (matrix rows 2 and 3): a hanging server, and reporting off ---
+  g55_reset
+  G58_D=$(g58_proj f 'true')
+  STRIDE_LIVE_REPORTING=0 g58_pre "$G58_D"
+  assert_eq "58f: STRIDE_LIVE_REPORTING=0 sends nothing" "0|0" "$G57_RC|$(g55_quiet)"
+  _g58_base=$G57_MS
+  printf '6' > "$G55_ACT.sleep"
+  g58_pre "$G58_D"
+  assert_eq "58f: a hanging server never fails the hook or slows it beyond 2 seconds" "0|yes" \
+    "$G57_RC|$([ $(( G57_MS - _g58_base )) -lt 3200 ] && echo yes || echo "added $(( G57_MS - _g58_base ))")"
+  rm -f "$G55_ACT.sleep"
+  g55_reset
+  G58_D=$(g58_proj f2 'true')
+  printf '404' > "$G55_ACT.status"
+  g58_pre "$G58_D"
+  assert_eq "58f: a 404 server never fails the hook" "0" "$G57_RC"
+
+  # --- 58g: reporting leaves the .stride.md shell as it was ---
+  g55_reset
+  G58_D=$(g58_proj g 'mkdir -p sub; cd sub; G58V=kept
+[ "$G58V" = kept ] && [ "$(basename "$PWD")" = sub ]
+sleep 0.2 & [ -n "$!" ]
+wait')
+  g58_pre "$G58_D"
+  assert_eq "58g: cd, variables, \$! and a bare wait still work, and it returns promptly" "0|yes" \
+    "$G57_RC|$([ "$G57_MS" -lt 6000 ] && echo yes || echo "$G57_MS")"
+
+  # --- 58h (matrix row 1): a command that outlasts the deadline ---
+  g55_reset
+  G58_D=$(g58_proj h 'sleep 30')
+  G58_IN=$(jq -nc --arg c "$G57_CMD" '{session_id:"s58",tool_input:{command:$c}}')
+  printf '%s' "$G58_IN" > "$G58_DIR/in.json"
+  STRIDE_HOOK_TIMEOUT_OVERRIDE=1 GEMINI_PROJECT_DIR="$G58_D" bash "$HOOK_SCRIPT" pre < "$G58_DIR/in.json" > /dev/null 2>&1 &
+  _g58_pid=$!
+  g55_wait 2 60 > /dev/null
+  assert_eq "58h: a timed-out command posts failed with timed_out while it still runs" \
+    "yes|$(g58_ev after_doing started 1)
+$(g58_ev after_doing failed 1 "$G58_DUR"',"reason_code":"timed_out","failed_command":"sleep 30"')" \
+    "$(kill -0 "$_g58_pid" 2>/dev/null && echo yes || echo no)|$(g58_events)"
+  pkill -P "$_g58_pid" 2>/dev/null; kill "$_g58_pid" 2>/dev/null; wait "$_g58_pid" 2>/dev/null
+  g55_reset
+  G58_D=$(g58_proj h2 'sleep 2')
+  STRIDE_HOOK_TIMEOUT_OVERRIDE=1 g58_pre "$G58_D"
+  assert_eq "58h: a command that ends late reports the real outcome last, same attempt" \
+    "0|$(g58_ev after_doing started 1)
+$(g58_ev after_doing failed 1 "$G58_DUR"',"reason_code":"timed_out","failed_command":"sleep 2"')
+$(g58_ev after_doing finished 1 "$G58_DUR")" "$G57_RC|$(g58_events)"
+
+  # --- 58i: the request matches stride's ---
+  G58_REF="$SCRIPT_DIR/../../stride/hooks/stride-hook.sh"
+  if [ -f "$G58_REF" ]; then
+    g58_norm() { jq -r 'select(.body | fromjson | .events[0].step == "after_doing") | [.method, .path, .ctype, .ua, .auth, (.body | sub(",\"client\":\\{[^}]*\\}"; "") | sub("\"duration_ms\":[0-9]+"; "\"duration_ms\":N"))] | join("|")' "$G55_LOG"; }
+    # A literal task id, which both routers resolve.
+    G58_CMD="curl -sS -X PATCH $G55_API/api/tasks/4242/complete -d @p.json"
+    g55_reset
+    jq -nc --arg c "$G58_CMD" '{session_id:"s58",tool_input:{command:$c}}' \
+      | GEMINI_PROJECT_DIR="$(g58_proj i 'false')" bash "$HOOK_SCRIPT" pre > /dev/null 2>&1
+    _g58_mine=$(g58_norm)
+    g55_reset
+    G58_D=$(g58_proj i2 'false')
+    jq -nc --arg c "$G58_CMD" '{session_id:"s58",tool_input:{command:$c}}' \
+      | CLAUDE_PROJECT_DIR="$G58_D" bash "$G58_REF" pre > /dev/null 2>&1
+    assert_eq "58i: requests match the stride reference bytes" "$(g58_norm)" "$_g58_mine"
+    assert_eq "58i: and there are two of them" "2" "$(printf '%s\n' "$_g58_mine" | grep -c .)"
+  else
+    echo "  SKIP: 58i: ../stride/hooks/stride-hook.sh is not beside this checkout"
+  fi
+
+  # --- 58j: the docs ---
+  assert_contains "58j: the README says the failing command is sent" "failed_command" "$(cat "$SCRIPT_DIR/../README.md")"
+  assert_contains "58j: SECURITY says it too" "failed_command" "$(cat "$SCRIPT_DIR/../SECURITY.md")"
+
+  kill "$G58_SRV_PID" 2>/dev/null || :
+  wait "$G58_SRV_PID" 2>/dev/null || :
 fi
 
 

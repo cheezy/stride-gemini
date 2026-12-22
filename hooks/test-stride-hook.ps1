@@ -5424,6 +5424,8 @@ $g28Job = Start-Job -ArgumentList $g28Port, $g28Log, $g28Ctl -ScriptBlock {
             $spec = (Get-Content -LiteralPath $Ctl -Raw).Trim() -split '\s+'
             $status = [int]$spec[0]
             $sleep = if ($spec.Count -gt 1) { [double]$spec[1] } else { 0 }
+            # A third word limits the sleep to requests whose body holds it.
+            if ($spec.Count -gt 2 -and -not [Text.Encoding]::UTF8.GetString($bytes).Contains($spec[2])) { $sleep = 0 }
             if ($sleep -gt 0) { Start-Sleep -Milliseconds ([int]($sleep * 1000)) }
             $out = if ($status -ge 200 -and $status -lt 300) { '{"directive":null}' } else { '{"error":"claim_released"}' }
             $ob = [Text.Encoding]::UTF8.GetBytes($out)
@@ -5656,6 +5658,116 @@ $g28D = New-G28Project 'h3' -Claimed
 $HookScript = $g28Broken; $null = Invoke-G28Complete $g28D; $HookScript = $g28Real
 Assert-Eq "28h: break-it -- without the complete call a completion sends nothing" '0' $(if ($g28B -ceq $g28Src) { 'UNCHANGED' } else { [string](Get-G28Quiet) })
 Remove-Item -Force $g28Broken -ErrorAction SilentlyContinue
+Reset-G28
+
+# ============================================================
+# Test Group 29: W3284 -- the hook outcomes
+# (a port of stride W3280; mirrors bash Group 58)
+# ============================================================
+# Against Group 28's stand-in: after_doing and before_review report started and
+# then finished or failed, a slow command is reported timed_out without being
+# stopped, and no output is ever sent.
+Write-Host ""
+Write-Host "=== Test Group 29: W3284 hook outcomes ==="
+
+Remove-Item Env:\STRIDE_HOOK_TIMEOUT_OVERRIDE -ErrorAction SilentlyContinue
+function New-G29Project {
+    param([string]$Name, [string]$AfterDoing = 'true', [string]$BeforeReview = 'true')
+    $d = New-G28Project "29-$Name" -Claimed
+    [IO.File]::WriteAllText((Join-Path $d '.stride.md'), "## after_doing`n``````bash`n$AfterDoing`n```````n`n## before_review`n``````bash`n$BeforeReview`n```````n")
+    return $d
+}
+function Get-G29Events {
+    @(Get-G28Bodies | ForEach-Object {
+            $_ -replace '"duration_ms":[0-9]+', '"duration_ms":N'
+        } | Where-Object { $_ -match '"step":"(after_doing|before_review)"' } |
+        ForEach-Object { [regex]::Match($_, '"events":\[(.*)\],"client"').Groups[1].Value }) -join "`n"
+}
+function Get-G29Ev {
+    param([string]$Step, [string]$State, [int]$Attempt, [string]$Rest = '')
+    return '{"step":"' + $Step + '","state":"' + $State + '","attempt":' + $Attempt + $Rest + '}'
+}
+function Invoke-G29Post {
+    param([string]$Dir, [string]$NeedsReview)
+    $resp = '{"data":{"id":4242,"identifier":"W9001","needs_review":' + $NeedsReview + ',"status":"in_progress"},"hooks":[]}'
+    $in = @{ session_id = 's'; tool_input = @{ command = "curl -sS -X PATCH $g28Api/api/tasks/4242/complete -d @p.json" }; tool_response = @{ stdout = $resp } } | ConvertTo-Json -Compress -Depth 5
+    return (Invoke-HookScript -InputJson $in -Phase 'post' -ProjectDir $Dir)
+}
+$g29Dur = ',"duration_ms":N'
+
+# 29a: started then finished, no output, then the next attempt.
+Reset-G28
+$g29D = New-G29Project 'a' 'echo G29OUTPUT-$((40+2))'
+$g29R = Invoke-G28Complete $g29D
+Assert-Eq "29a: a passing after_doing exits 0" '0' ([string]$g29R.ExitCode)
+Assert-Eq "29a: started then finished" ((Get-G29Ev after_doing started 1) + "`n" + (Get-G29Ev after_doing finished 1 $g29Dur)) (Get-G29Events)
+Assert-Eq "29a: no request carries hook output" 'False' ([string](((Get-G28Bodies) -join "`n").Contains('G29OUTPUT')))
+Assert-Eq "29a: stdout is still the one success document" 'success' ([string]($g29R.Stdout | ConvertFrom-Json).status)
+Reset-G28
+$null = Invoke-G28Complete $g29D
+Assert-Eq "29a: a retried hook posts the next attempt" ((Get-G29Ev after_doing started 2) + "`n" + (Get-G29Ev after_doing finished 2 $g29Dur)) (Get-G29Events)
+
+# 29b: a failing command.
+Reset-G28
+$g29D = New-G29Project 'b' 'false'
+$g29R = Invoke-G28Complete $g29D
+Assert-Eq "29b: a failing after_doing still exits 2" '2' ([string]$g29R.ExitCode)
+Assert-Eq "29b: started then failed with the command" ((Get-G29Ev after_doing started 1) + "`n" + (Get-G29Ev after_doing failed 1 ($g29Dur + ',"failed_command":"false"'))) (Get-G29Events)
+Reset-G28
+$g29D = New-G29Project 'b2' ('false ' + ('abcd ' * 38) + 'abcdefghijklmnop')
+$null = Invoke-G28Complete $g29D
+$g29Fc = [string](((Get-G28Last).body | ConvertFrom-Json).events[0].failed_command)
+Assert-Eq "29b: failed_command is cut to at most 200 characters at a word" ('false ' + ('abcd ' * 38).TrimEnd()) $g29Fc
+
+# 29c: before_review only while the task waits for review.
+Reset-G28
+$g29D = New-G29Project 'c'
+$null = Invoke-G29Post $g29D 'true'
+Assert-Eq "29c: a needs_review completion reports before_review" ((Get-G29Ev before_review started 1) + "`n" + (Get-G29Ev before_review finished 1 $g29Dur)) (Get-G29Events)
+Reset-G28
+$g29D = New-G29Project 'c2'
+$null = Invoke-G29Post $g29D 'false'
+Assert-Eq "29c: a no-review completion reports nothing" '0' ([string](Get-G28Quiet))
+
+# 29d: a 409 stops the posts and leaves the stop notice.
+Reset-G28 '409 0'
+$g29D = New-G29Project 'd'
+$g29R = Invoke-G28Complete $g29D
+Assert-Eq "29d: after a 409 nothing more is posted" '0|1' "$($g29R.ExitCode)|$(Get-G28Quiet)"
+Assert-Eq "29d: the stop notice is left" 'True' ([string](Test-Path (Join-Path $g29D '.stride/.heartbeat-notice')))
+
+# 29e: reporting off.
+Reset-G28
+$g29D = New-G29Project 'e'
+$env:STRIDE_LIVE_REPORTING = '0'
+$g29R = Invoke-G28Complete $g29D
+Remove-Item Env:\STRIDE_LIVE_REPORTING
+Assert-Eq "29e: STRIDE_LIVE_REPORTING=0 sends nothing" '0|0' "$($g29R.ExitCode)|$(Get-G28Quiet)"
+
+# 29f: a command that outlasts the deadline, then ends.
+Reset-G28
+$g29D = New-G29Project 'f' 'sleep 3'
+$env:STRIDE_HOOK_TIMEOUT_OVERRIDE = '1'
+$g29R = Invoke-G28Complete $g29D
+Remove-Item Env:\STRIDE_HOOK_TIMEOUT_OVERRIDE
+Assert-Eq "29f: timed_out, then the real outcome with the same attempt" ('0|' + (Get-G29Ev after_doing started 1) + "`n" + (Get-G29Ev after_doing failed 1 ($g29Dur + ',"reason_code":"timed_out","failed_command":"sleep 3"')) + "`n" + (Get-G29Ev after_doing finished 1 $g29Dur)) "$($g29R.ExitCode)|$(Get-G29Events)"
+
+# 29g: a hanging server never fails the hook.
+Reset-G28 '202 6'
+$g29D = New-G29Project 'g'
+$g29Sw = [Diagnostics.Stopwatch]::StartNew()
+$g29R = Invoke-G28Complete $g29D
+$g29Sw.Stop()
+Assert-Eq "29g: a hanging server never fails or stalls the hook" '0|True' "$($g29R.ExitCode)|$($g29Sw.ElapsedMilliseconds -lt 5000)"
+Start-Sleep -Seconds 6
+
+# 29h: a slow answer to timed_out alone does not drop the real outcome.
+Reset-G28 '202 1.5 timed_out'
+$g29D = New-G29Project 'h' 'sleep 3'
+$env:STRIDE_HOOK_TIMEOUT_OVERRIDE = '1'
+$g29R = Invoke-G28Complete $g29D
+Remove-Item Env:\STRIDE_HOOK_TIMEOUT_OVERRIDE
+Assert-Eq "29h: a slow timed_out post still leaves the real outcome" 'True' ([string]((Get-G29Events).Contains('"state":"finished"')))
 Reset-G28
 
 Stop-Job $g28Job -ErrorAction SilentlyContinue
