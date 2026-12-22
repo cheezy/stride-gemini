@@ -2366,7 +2366,12 @@ function Start-G15Listener {
         try {
             $l.Start()
             for ($i = 0; $i -lt $Count; $i++) {
-                $ctx = $l.GetContext()
+                # Wait in slices, never in a bare GetContext(): that call cannot be
+                # interrupted, so Remove-Job would stall 120s and then kill the
+                # process without waiting for it to let go of the port.
+                $pending = $l.GetContextAsync()
+                while (-not $pending.Wait(100)) { }
+                $ctx = $pending.Result
                 $ctx.Response.StatusCode = $Code
                 $bytes = [System.Text.Encoding]::UTF8.GetBytes($Body)
                 $ctx.Response.ContentType = 'application/json'
