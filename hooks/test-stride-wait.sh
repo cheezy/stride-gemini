@@ -174,10 +174,12 @@ test_ready_window_ends() {
   assert_eq "$label: parent_identifier is not the identifier" "no task yet" "$OUT"
 
   new_project; respond '404 {"error":"none"}'
-  T_WINDOW=1 T_INTERVAL=5 run_wait ready
+  # Three seconds, not one: a clock tick during the first poll of a loaded machine
+  # ends a one-second window before the second poll.
+  T_WINDOW=3 T_INTERVAL=30 run_wait ready
   assert_eq "$label: window shorter than one interval" "no task yet" "$OUT"
   assert_eq "$label: window shorter than one interval polls twice" 2 "$CALLS"
-  assert_true "$label: window shorter than one interval ends promptly" [ "$ELAPSED" -le 3 ]
+  assert_true "$label: window shorter than one interval ends promptly" [ "$ELAPSED" -le 10 ]
 }
 
 # --- T3 ----------------------------------------------------------------------

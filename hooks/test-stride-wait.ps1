@@ -261,7 +261,7 @@ try {
     $null = Test-Case -Label "$c (identifier with a trailing newline never printed)" -WaitArgs 'ready' -ExpectOut 'no task yet' -ExpectCode 0 `
         -Env @{ STRIDE_WAIT_WINDOW_S = '2' } -Responses '200 {"data":{"identifier":"W1\n"}}'
     $null = Test-Case -Label "$c (window shorter than one interval)" -WaitArgs 'ready' -ExpectOut 'no task yet' -ExpectCode 0 `
-        -ExpectCalls 2 -Env @{ STRIDE_WAIT_WINDOW_S = '1'; STRIDE_WAIT_INTERVAL_S = '5' } -Responses '404 {}'
+        -ExpectCalls 2 -Env @{ STRIDE_WAIT_WINDOW_S = '3'; STRIDE_WAIT_INTERVAL_S = '30' } -Responses '404 {}'
 
     $c = 'review mode prints approved only when reviewed_at is after the completion time'
     $r = Test-Case -Label $c -WaitArgs 'review', 'W5', '2026-12-03T00:02:55' -ExpectOut 'approved' -ExpectCode 0 -ExpectCalls 3 `

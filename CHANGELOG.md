@@ -40,6 +40,7 @@ The audit also found **zero** GitHub releases without a matching tag, so the rec
 - **The decomposer no longer suggests sub-goals** (W3316, a port of stride W3313). A goal cannot contain another goal, and the server refuses one, so `task-decomposer` now says to create separate goals when a new one would need more than 8 tasks, and to keep the tasks of an existing goal in it.
 - **The decomposer is told when the goal already exists** (W3316). Its output is always a goal object, and neither caller said whether the goal was there, so the 8-task rule could not be applied and the object looked ready to send. Both callers now pass that fact, and `task-decomposer` says that the caller then creates only the tasks.
 - `stride-subagent-workflow` no longer says to skip decomposition for every `work` and `defect` task. A large one with no children, or one with a 25+ hour estimate, is split, as its own trigger already said (W3316).
+- The `stride-wait.sh` test for a window shorter than one interval uses a three-second window. With one second, a clock tick on a busy machine could end the wait before its second poll and fail the test. The script is unchanged.
 
 ## [1.62.0] - 2026-12-23
 
