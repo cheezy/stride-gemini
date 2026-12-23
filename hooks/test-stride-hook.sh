@@ -2657,7 +2657,7 @@ STRIDE
 
   # 16c: line_continues unit — sourced directly from the hook script.
   lc_check() {
-    ( source "$HOOK_SCRIPT" 2>/dev/null || true
+    ( source "$HOOK_SCRIPT" "" 2>/dev/null || true  # "": not our own $1 as its phase
       if line_continues "$1"; then echo yes; else echo no; fi )
   }
   assert_eq "16c: trailing unescaped backslash continues" "yes" "$(lc_check 'echo one \')"
@@ -9785,7 +9785,7 @@ CURLSTUB
   # 54i: the gate's own truth table, sourced. Absent and empty are NOT false.
   # g54_gate <flag|UNSET> [cache TASK_ID] [target task]; both ids default 42.
   g54_gate() {
-    ( source "$HOOK_SCRIPT" 2>/dev/null || true
+    ( source "$HOOK_SCRIPT" "" 2>/dev/null || true  # "": not our own $1 as its phase
       if [ "$1" = "UNSET" ]; then unset TASK_NEEDS_REVIEW; else TASK_NEEDS_REVIEW="$1"; fi
       TASK_ID="${2-42}"
       task_skips_diff_upload "${3-42}" && echo skip || echo upload )
@@ -11340,7 +11340,7 @@ G57FLOW
   assert_contains "57i: SECURITY.md says the prompt is never read" "The prompt is never read." "$(cat "$SCRIPT_DIR/../SECURITY.md")"
   assert_eq "57i: the CHANGELOG names W3333 with stride W3273 and W3274 once" "1" \
     "$(grep -c 'W3333, a port of stride W3273 and W3274' "$SCRIPT_DIR/../CHANGELOG.md")"
-  assert_eq "57i: the CHANGELOG's top release is 1.61.0, matching gemini-extension.json" "1.61.0|1.61.0" \
+  assert_eq "57i: the CHANGELOG's top release is 1.62.0, matching gemini-extension.json" "1.62.0|1.62.0" \
     "$(grep -m1 -o '^## \[[0-9.]*\]' "$SCRIPT_DIR/../CHANGELOG.md" | tr -d '#[] ')|$G55_VER"
   assert_contains "57i: the completing skill writes the outcomes file" 'slurpfile oc "$GEMINI_PROJECT_DIR/.stride/.outcomes-<IDENTIFIER>.json"' \
     "$(cat "$SCRIPT_DIR/../skills/stride-completing-tasks/SKILL.md")"

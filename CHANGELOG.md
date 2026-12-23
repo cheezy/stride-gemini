@@ -21,7 +21,9 @@ Why accepted rather than backfilled:
 
 The audit also found **zero** GitHub releases without a matching tag, so the record is incomplete in only this one direction.
 
-## [Unreleased]
+## [1.62.0] - 2026-12-23
+
+Edge cases become unit tests, a port of the unit-test half of stride W3346 (W3354).
 
 ### Changed
 
@@ -29,6 +31,11 @@ The audit also found **zero** GitHub releases without a matching tag, so the rec
 - `agents/task-reviewer.md` treats an edge case without a unit test as unmapped, which is an Important `testing` issue. Before, any kind of test or a verified matrix row was enough. Neither the entry's own text nor a matrix row can waive the test, and an empty list makes this rule raise nothing. An edge case misplaced in `manual_tests` is held to the same rule, and the sample finding offers a waiver only for a row no edge case covers. No block key was added and `schema_version` stays at 1.7.
 - `stride-creating-tasks`, `stride-creating-goals`, `stride-enriching-tasks`, `agents/task-enricher.md` and `agents/task-decomposer.md` tell authors to list a unit test for each edge case, and their checklists and examples follow. In a manual-only strategy the `Boundary` and `Null / empty` matrix rows name a unit test or are waived.
 - The exploratory testing gate did not move: only `manual_tests` opens it. Test Group 59 (bash) and Test Group 30 (PowerShell) pin this and the rules above.
+
+### Fixed
+
+- Two flaky stop-gate tests in `hooks/test-stride-hook.ps1` (15c and 15k): their stand-in listener now stops when asked, so it is gone before the next one starts on its port. The gate itself is unchanged.
+- `assert_contains` in `hooks/test-stride-hook.sh` no longer pipes into `grep -q`, which could fail a check whose text was present.
 
 ## [1.61.0] - 2026-12-22
 
