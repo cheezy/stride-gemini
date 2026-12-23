@@ -10374,7 +10374,10 @@ else
   assert_eq "56a: no task heartbeat stamp is written" "no" "$(g56_has "$G56_D/.stride/.heartbeat-last")"
   g56_run "$G56_D"; g56_run "$G56_D" "$HOOK_SCRIPT" heartbeat-post
   assert_eq "56a: nothing more within 60 seconds" "1" "$(g55_quiet)"
+  # A try the clock ticked in may have posted, so each try starts again from
+  # the one POST logged so far.
   for _g56_try in 1 2 3 4 5; do
+    _g56_first=$(head -n 1 "$G55_LOG"); printf '%s\n' "$_g56_first" > "$G55_LOG"
     _g56_t0=$(date +%s); printf '%s\n' "$(( _g56_t0 - 60 ))" > "$G56_D/.stride/.session-signal-last"
     g56_run "$G56_D"
     [ "$(date +%s)" = "$_g56_t0" ] && break
