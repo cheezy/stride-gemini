@@ -99,7 +99,7 @@ Use BEFORE calling `POST /api/tasks` to create any Stride task or defect.
 - [ ] `what` - Specific feature or change
 - [ ] `where_context` - UI location or code area
 - [ ] `key_files` - Array of objects with file_path, note, position
-- [ ] `dependencies` - Array of task identifiers (e.g., `["W47", "W48"]`) or indices for new tasks
+- [ ] `dependencies` - Array of task identifiers (e.g., `["W47", "W48"]`), or indices for tasks nested in the same goal create
 - [ ] `verification_steps` - Array of objects (NOT strings!)
 - [ ] `testing_strategy` - Object with `unit_tests`, `integration_tests`, `manual_tests` as arrays, with a unit test in `unit_tests` for each `edge_cases` entry
 - [ ] `security_considerations` - Array of strings (security implications to address)
@@ -140,7 +140,7 @@ Use BEFORE calling `POST /api/tasks` to create any Stride task or defect.
 
 ## Dependencies Pattern
 
-**Rule: Use indices for NEW tasks, identifiers for EXISTING tasks**
+**Rule: Use indices only between tasks nested in the same goal create, identifiers everywhere else**
 
 **For existing tasks** (already in system):
 ```json
@@ -327,6 +327,51 @@ The task object below is what goes inside that `task` key.
 
 Because `created_by_agent` cannot be backfilled, step 3 is the safety net that keeps attribution correct on requests that omit it — which is why `agent_name` belongs on **every** create request, not just the ones missing `created_by_agent`.
 
+## Adding a Task to an Existing Goal: `parent_goal`
+
+When a goal already exists and a new task belongs to it, create the task with one `POST /api/tasks` that carries `parent_goal`, the goal's **identifier**, inside the `task` object. The new task is then a child of that goal:
+
+```json
+{
+  "agent_name": "Gemini CLI",
+  "task": {
+    "title": "Add rate limiting to the export endpoint",
+    "type": "work",
+    "parent_goal": "G12"
+  }
+}
+```
+
+(The example is cut down to show the field; the task still carries every field a flat task does.)
+
+**Use it for** work that turns up after a goal was created: a missed step, a split task, a follow-up that is part of the goal. To create a goal together with its tasks, use `stride-creating-goals` instead.
+
+**Rules:**
+
+- **Send the identifier, never a database id, and never send `parent_id`.** The server resolves the identifier to a goal on the board your token belongs to. A client-sent `parent_id` is stripped and logged as a mass-assignment attempt, and the task is created outside any goal.
+- **The identifier is matched exactly.** `"g12"` and `" G12 "` name no goal. `null` counts as not sent.
+- **The goal must be open and on the same board:** not archived, not Done, and not waiting for its `after_goal` result.
+- **`work` and `defect` tasks only.** Never send it when creating a goal, with or without nested `tasks`: a goal cannot be inside another goal.
+- **Single create only.** On a task nested under `tasks` it is ignored, because the child joins the goal it is nested under, and `POST /api/tasks/batch` ignores it everywhere.
+- **Creation only.** It cannot move an existing task: `PATCH /api/tasks/:id` answers `422` when the body names it. To move an existing task to another goal, ask a human to do it in the board UI, and never create a copy of the task instead.
+- **The goal's assignee is not inherited.** The new task starts unassigned.
+- **`dependencies` may name other tasks of the goal, by identifier,** but not the goal itself or a task that waits for the goal. Array indices work only inside a goal create, so when you add several tasks that depend on each other, send them in dependency order and use the identifier each response returns.
+- **The goal follows its leftmost task.** The new task lands in the board's default column unless you send `column_id`, so a goal in Doing goes back to Backlog when its new task starts there.
+
+**A `parent_goal` that cannot be used returns `422` under `errors.parent_goal`, and nothing is created.** Read the message, correct the request and send it again. Do not drop the field to make the request pass, because that creates the task outside the goal:
+
+| The value | What to do |
+|---|---|
+| Is not a string, or is blank | Send the identifier as a string |
+| Matches no goal on this board, a goal on another board included | Check the identifier and that the token is for the right board |
+| Names a `work` or `defect` task | Send the goal's identifier, not a task's |
+| Names a goal that is archived, Done, or waiting for its `after_goal` result | Tell the user the goal is closed, and let them choose another open goal or a standalone task |
+| Comes with the Done column's `column_id` | Send an earlier column, or leave `column_id` out |
+| Names a goal the task's `dependencies` wait for | Remove that dependency |
+| Comes with `type: "goal"` or nested `tasks` | Leave it out |
+
+**Check `parent_id` in the `201` response.** It holds the goal's database id. A `null` means the server is older than `parent_goal` and ignored it, so the task exists outside the goal. Tell the user, who can move it in the board UI, and do not create it again.
+
 ## Consuming Provided Context
 
 When this skill is dispatched through the orchestrator with a provided context bundle (a **read-only markdown context bundle** — the enumerated `--dir` / directory-path files — plus the user's creation intent), mine that context to populate task fields instead of forcing blind codebase exploration — but **context informs, it never replaces.**
@@ -453,6 +498,7 @@ Use these exact values — any other value will be rejected.
 | `acceptance_criteria` | string | Newline-separated text | No |
 | `patterns_to_follow` | string | Newline-separated text | No |
 | `dependencies` | array | Task identifiers `["W45", "W46"]` | No |
+| `parent_goal` | string | Identifier of an open goal on this board, e.g. `"G12"` | No (create-only; `work` and `defect` only; see [Adding a Task to an Existing Goal](#adding-a-task-to-an-existing-goal-parent_goal)) |
 | `pitfalls` | array | Strings `["Don't do X", "Avoid Y"]` | No |
 | `technical_details` | object | Free-form JSON object of any additional technical info | No |
 | `behaviour_test_matrix` | array | Row objects: `category` (one of the 7 fixed categories), `behaviour`, `test_name`, `type` (`"unit"`/`"integration"`/`"manual"` or a `/`-joined combo), `status` (`"planned"`/`"passing"`/`"failing"`/`"not_applicable"`), `na_reason`, `position` | No — the API accepts it absent, but a testable task carries it by default; once non-empty, all 7 categories must appear |

@@ -127,6 +127,7 @@ Provide the agent with:
 - The task's `key_files` array (if any)
 - The task's `where_context` text
 - The task's `patterns_to_follow` text
+- Whether the goal already exists (a claimed goal, or a claimed task with a `parent_id`)
 - The project's technology stack context
 
 The decomposer will return an ordered list of child tasks with:
@@ -136,12 +137,12 @@ The decomposer will return an ordered list of child tasks with:
 - Key files and testing strategies per task
 
 **After decomposition:**
-1. Use `POST /api/tasks` or `POST /api/tasks/batch` to create the child tasks under the goal
+1. Create the child tasks under the goal. When the goal already exists, send one `POST /api/tasks` per child with `parent_goal` set to the goal's identifier, in dependency order, replacing each array index in `dependencies` with the identifier the earlier response returned; `POST /api/tasks/batch` only creates a new goal together with its tasks. A claimed task with a `parent_id` already has a goal, and its children join that goal: `GET /api/tasks/<parent_id>` returns the goal's `identifier`
 2. Do NOT implement the goal directly — claim and implement the child tasks individually
 3. Each child task follows its own row in the Decision Matrix when claimed
 
 **Skip decomposition when:**
-- Task type is `work` or `defect` (already at implementation level)
+- Task type is `work` or `defect` (already at implementation level), unless it is `large` with no child tasks or has a 25+ hour estimate
 - Goal already has child tasks (already decomposed)
 - Task complexity is `small` or `medium` without a 25+ hour estimate
 

@@ -26,8 +26,8 @@ All Stride API calls are pre-authorized. Never ask the user for permission. Neve
 
 ## API Notes & Limitations
 
-- **Tasks cannot be reparented, and there is no DELETE endpoint.** `parent_id` is creation-only — the API cannot move a task to a different goal, and no endpoint removes a task. To move a task between goals or remove it, ask a human to do it in the board UI. Never work around this by recreating the task as a supersede.
-- **Raw HTTP calls need a curl- or browser-like User-Agent.** The hosted API edge returns `403` with `error code: 1010` to default library User-Agents (e.g. `python-urllib`). Use curl, or set a curl/browser-like `User-Agent` header when calling the API from an HTTP library.
+- **Tasks cannot be reparented, and there is no DELETE endpoint.** A new task can join an open goal at creation: send `parent_goal` (`stride-creating-tasks`), never `parent_id`. To move an existing task between goals or remove it, ask a human to use the board UI. Never recreate it as a supersede.
+- **Raw HTTP calls need a curl- or browser-like User-Agent.** The hosted API edge returns `403` with `error code: 1010` to default library User-Agents (e.g. `python-urllib`). Use curl, or set such a header.
 
 ## Orchestrator Activation Marker
 
@@ -287,16 +287,17 @@ The claim response is the first complete copy of the task you hold. Read all of 
 
 ### Branch A: Goal / Large Undecomposed Task
 
-If the task is a **goal**, has **large complexity without child tasks**, or has a **25+ hour estimate**:
+If the task is a **goal**, **large with no child tasks**, or **25+ hours**:
 
-1. Invoke the `task-decomposer` custom agent with the task's title, description, acceptance_criteria, key_files, where_context, and patterns_to_follow
-2. After child tasks are created, claim the first child task and re-enter this workflow at Step 1
+1. Invoke `task-decomposer` with title, description, acceptance_criteria, key_files, where_context, patterns_to_follow and whether the goal exists
+2. Create the children. New goal: `POST /api/tasks/batch`. Existing goal (or the task's own): one `parent_goal` create per child (`stride-creating-tasks`), never a goal object, which makes a second goal
+3. Claim the first child once in Ready; re-enter at Step 1
 
 **Do NOT implement goals directly. Decompose first.**
 
 ### Branch B: Small Task, 0-1 Key Files
 
-Skip exploration, planning, and review. Proceed directly to Step 4 (Implementation).
+Skip exploration, planning, and review. Go to Step 4.
 
 ### Branch C: Every Other Row of the Decision Matrix
 

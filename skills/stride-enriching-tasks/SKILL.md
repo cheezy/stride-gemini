@@ -210,6 +210,8 @@ After enrichment is complete, submit via `POST /api/tasks`:
 
 `POST /api/tasks` takes a **request envelope**: the enriched task fields go under the `task` root key, and `agent_name` rides at the **top level, beside it** — set to `"Gemini CLI"`, the exact same plain agent name sent as `agent_name` on claim and complete. A bare task object is rejected with `422 Missing 'task' key`.
 
+**A new task for an existing goal needs `parent_goal`.** When the request names an open goal, add `parent_goal` with the goal's identifier to the enriched fields before you send them. The `task-enricher` agent does not return it, and it cannot be added later, because `PATCH` refuses it. Then check `parent_id` in the response. The rules are in "Adding a Task to an Existing Goal" in `stride-creating-tasks`.
+
 ```bash
 curl -s -X POST \
   -H "Authorization: Bearer $STRIDE_API_TOKEN" \
