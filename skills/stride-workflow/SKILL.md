@@ -1132,7 +1132,7 @@ GEMINI CLI WORKFLOW:
 ├─ 1. Discovery: GET /api/tasks/next?response_view=slim (summary only)
 ├─ 2. Claim: POST /api/tasks/claim (hooks auto-fire via hooks.json); review the full body it returns, enrich if needed
 ├─ 3. Explore (check decision matrix):
-│     ├─ Goal/large undecomposed → Invoke task-decomposer → Claim children
+│     ├─ Goal/large undecomposed → Decompose → Create children, claim first
 │     ├─ Small, 0-1 key_files → Skip to Step 4
 │     └─ Otherwise → Invoke task-explorer (+ outline approach when the matrix's Plan column says YES)
 ├─ 4. Implement: Write code using explorer output and task metadata

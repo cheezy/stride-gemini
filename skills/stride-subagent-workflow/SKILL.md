@@ -144,7 +144,7 @@ The decomposer will return an ordered list of child tasks with:
 **Skip decomposition when:**
 - Task type is `work` or `defect` (already at implementation level), unless it is `large` with no child tasks or has a 25+ hour estimate
 - Goal already has child tasks (already decomposed)
-- Task complexity is `small` or `medium` without a 25+ hour estimate
+- Task complexity is `small` or `medium` without a 25+ hour estimate, unless the type is `goal`
 
 ## Phase 1: Exploration (After Claim, Before Coding)
 

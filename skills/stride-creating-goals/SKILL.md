@@ -174,9 +174,9 @@ The batch endpoint is `POST /api/tasks/batch` but the JSON must use `"goals"` as
 
 ## Dependency Patterns
 
-### Within goals (use array indices):
+### Within one goal create (use array indices):
 
-When creating tasks within the SAME goal, use array indices because identifiers don't exist yet:
+When creating tasks nested in the SAME goal create, use array indices because identifiers don't exist yet. A task added later with `parent_goal` uses identifiers instead:
 
 ```json
 {
@@ -474,7 +474,7 @@ BATCH GOALS: POST /api/tasks/batch
 }
 
 DEPENDENCY RULES:
-├─ Within goal → Use indices [0, 1, 2]
+├─ Within one goal create → Use indices [0, 1, 2]
 ├─ Existing tasks → Use IDs ["W47", "W48"]
 ├─ Across goals in batch → DON'T (create sequentially)
 └─ Never specify IDs for new tasks (auto-generated)

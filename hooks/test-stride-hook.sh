@@ -11872,6 +11872,13 @@ else
     'The caller creates only the tasks, one at a time with `parent_goal`, and never sends the goal object' "$(cat "$G60_DEF")"
   g60_one "60b: Phase 0 does not skip a large work or defect task" \
     '(already at implementation level), unless it is `large` with no child tasks or has a 25+ hour estimate' "$G60_SW"
+  g60_one "60b: creating-goals uses indices only inside one goal create" '### Within one goal create (use array indices):' "$G60_GO"
+  g60_one "60b: and identifiers for a task added later" 'A task added later with `parent_goal` uses identifiers instead:' "$G60_GO"
+  g60_one "60b: its decision card agrees" 'Within one goal create → Use indices [0, 1, 2]' "$G60_GO"
+  g60_one "60b: Phase 0 does not skip a small or medium goal" \
+    'Task complexity is `small` or `medium` without a 25+ hour estimate, unless the type is `goal`' "$G60_SW"
+  g60_one "60b: the quick reference creates the children before claiming one" \
+    'Decompose → Create children, claim first' "$(cat "$G60_WFF")"
 
   # --- 60c: the workflow's limitations line agrees with creating-tasks ---
   g60_one "60c: a new task can join an open goal, never by parent_id" \
