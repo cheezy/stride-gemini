@@ -11879,6 +11879,14 @@ else
     'Task complexity is `small` or `medium` without a 25+ hour estimate, unless the type is `goal`' "$G60_SW"
   g60_one "60b: the quick reference creates the children before claiming one" \
     'Decompose → Create children, claim first' "$(cat "$G60_WFF")"
+  g60_one "60b: the decomposer names a task outside its output by identifier" \
+    'Array indices [0, 1, 2] for tasks in this output, existing identifiers for any other task' "$(cat "$G60_DEF")"
+  g60_one "60b: including one already in the existing goal" \
+    'outside this output**, including one already in the existing goal, using its identifier' "$(cat "$G60_DEF")"
+  g60_one "60b: creating-goals opens with the same index rule" \
+    'Dependencies between tasks nested in one goal create use array indices' "$G60_GO"
+  g60_one "60b: so does its reason for indices" 'Within one goal create, use position indices' "$G60_GO"
+  g60_one "60b: so does its workflow" 'Use indices [0, 1, 2] within one goal create' "$G60_GO"
 
   # --- 60c: the workflow's limitations line agrees with creating-tasks ---
   g60_one "60c: a new task can join an open goal, never by parent_id" \

@@ -21,7 +21,7 @@ Creating the goal and its nested tasks is the **terminal action** of this skill.
 
 The batch API has a critical format requirement ONLY documented here:
 - Root key MUST be `"goals"` — NOT `"tasks"` (most common mistake, causes 422 error)
-- Dependencies within goals use array indices `[0, 1, 2]`
+- Dependencies between tasks nested in one goal create use array indices `[0, 1, 2]`
 - Dependencies across goals use identifiers `["W47", "W48"]`
 - Nested tasks MUST follow full `stride-creating-tasks` specification
 - NEVER specify identifiers — they are auto-generated
@@ -201,7 +201,7 @@ When creating tasks nested in the SAME goal create, use array indices because id
 }
 ```
 
-**Why indices?** Tasks don't have identifiers (W47, G12) until AFTER they're created. Within a goal, use position indices (0, 1, 2).
+**Why indices?** Tasks don't have identifiers (W47, G12) until AFTER they're created. Within one goal create, use position indices (0, 1, 2).
 
 ### Across goals or existing tasks (use identifiers):
 
@@ -442,7 +442,7 @@ A rich context bundle is a head start on the goal and its task breakdown — not
 3. **Structure goal** - Include goal-level fields (title, type, complexity, description)
 4. **Plan nested tasks** - Break down into logical tasks with dependencies
 5. **Use stride-creating-tasks** - Each nested task needs full specification
-6. **Set dependencies** - Use indices [0, 1, 2] within goal
+6. **Set dependencies** - Use indices [0, 1, 2] within one goal create
 7. **Verify format** - Batch? Root key MUST be "goals"
 8. **Create goal** - Call appropriate endpoint
 9. **Verify creation** - Check response for identifiers
