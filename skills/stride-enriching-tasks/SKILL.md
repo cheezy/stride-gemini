@@ -132,7 +132,7 @@ List sibling modules in the same directory as `key_files`. Find the closest anal
 
 **Step 3: Analyze testing → `testing_strategy`, optional `behaviour_test_matrix`**
 
-Map each `key_file` to its corresponding test file (e.g., `lib/foo.ex` → `test/foo_test.exs`). Read existing tests to learn helper modules, factories, and assertion style. Generate `unit_tests`, `integration_tests`, `manual_tests`, `edge_cases`, and `coverage_target`.
+Map each `key_file` to its corresponding test file (e.g., `lib/foo.ex` → `test/foo_test.exs`). Read existing tests to learn helper modules, factories, and assertion style. Generate `unit_tests`, `integration_tests`, `manual_tests`, `edge_cases`, and `coverage_target`. Edge cases are the boundary conditions you already know about, so each one needs its own unit test in `unit_tests`; exploratory testing finds out what nobody knows yet. The full rule is in `stride-creating-tasks` § testing_strategy.
 
 **`behaviour_test_matrix` (built here):** Project the behaviours the change must satisfy onto a `behaviour_test_matrix` — an array of rows, each pairing one behaviour with the real test that covers it — by mapping the `unit_tests` / `integration_tests` / `manual_tests` / `edge_cases` you just derived onto the **7 fixed categories**. If you produced test cases above, emit the matrix: that is the normal outcome. It is **not** one of the five review_queue-scored fields, so a legitimately absent matrix is never an empty pill — but omit it only when the task has no testable behaviour at all (a pure copy, docs, or config change), never just because some categories don't apply (that is what `na_reason` is for), and never emit filler rows:
 
@@ -191,7 +191,7 @@ Combine all discovered fields into the final task specification.
 - [ ] `dependencies` is an array (empty `[]` if none)
 - [ ] `verification_steps` is an array of objects with `step_type`, `step_text`, `position`
 - [ ] **`acceptance_criteria` is populated** — review_queue-scored; newline-separated string (NOT an array); blank or vague entries score as an empty pill
-- [ ] **`testing_strategy` is populated** — review_queue-scored; object with `unit_tests`, `integration_tests`, `manual_tests` as arrays of strings; empty arrays score as an empty pill
+- [ ] **`testing_strategy` is populated** — review_queue-scored; object with `unit_tests`, `integration_tests`, `manual_tests` as arrays of strings, with a unit test in `unit_tests` for each `edge_cases` entry; empty arrays score as an empty pill
 - [ ] **`security_considerations` is populated** — review_queue-scored; array of strings naming the security implications to address (or an explicit "None — …" reason); an empty array scores as an empty pill
 - [ ] **`pitfalls` is populated** — review_queue-scored; array of strings; an empty array scores as an empty pill
 - [ ] **`patterns_to_follow` is populated** — review_queue-scored; newline-separated string with file references (NOT an array); blank scores as an empty pill
@@ -289,7 +289,7 @@ The following shows a defect task after enrichment. `title`, `type`, and `descri
     {"step_type": "manual", "step_text": "Open a task with comments and verify timestamps appear next to each comment", "expected_result": "Each comment shows a human-readable timestamp", "position": 2}
   ],
   "testing_strategy": {
-    "unit_tests": ["Test comment render includes inserted_at timestamp"],
+    "unit_tests": ["Test comment render includes inserted_at timestamp", "Test a just-posted comment shows its time", "Test a prior-year comment shows the full date"],
     "integration_tests": ["Test task detail view displays comments with timestamps"],
     "manual_tests": ["Visual verification that timestamps appear and are readable in both light and dark mode"],
     "edge_cases": ["Comment created just now", "Comment from previous year (shows full date)"],

@@ -36,7 +36,9 @@ assert_eq() {
 
 assert_contains() {
   local label="$1" needle="$2" haystack="$3"
-  if echo "$haystack" | grep -qF "$needle"; then
+  # A here-string, not a pipe: grep -q stops at the first match, and under
+  # pipefail the writer's broken pipe would then fail a needle that is there.
+  if grep -qF "$needle" <<< "$haystack"; then
     echo -e "  ${GREEN}PASS${RESET}: $label"
     PASS=$((PASS + 1))
   else
@@ -11623,6 +11625,165 @@ $(g58_ev after_doing finished 1 "$G58_DUR")" "$G57_RC|$(g58_events)"
   wait "$G58_SRV_PID" 2>/dev/null || :
 fi
 
+
+# ============================================================
+# Test Group 59: a unit test for every edge case (W3354)
+# ============================================================
+# Ports the unit-test half of stride W3346. Edge cases are known boundary
+# conditions, so unit tests prove them: the authoring skills and agents list
+# one per edge case, workflow Step 4 writes it and pairs the two in
+# completion_notes, and review step 4 treats an edge case without one as
+# unmapped. The exploratory gate already read manual_tests alone; 59d pins it.
+# Test Group 30 in the .ps1 twin makes the same checks.
+#
+# Every pin counts occurrences and wants exactly 1 (0 where a phrase must stay
+# away), so deleting a rule and stating it twice both go red. Rules are counted
+# in the slice or line they belong to. Checklist, example and README pins read
+# the whole file, and so does the pin that keeps edge_cases out of the subagent
+# workflow. This is contract text only: no agent is run here.
+echo ""
+echo "=== Test Group 59: a unit test for every edge case (W3354) ==="
+
+G59_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+G59_WF="$G59_ROOT/skills/stride-workflow/SKILL.md"
+G59_SAW="$G59_ROOT/skills/stride-subagent-workflow/SKILL.md"
+G59_CT="$G59_ROOT/skills/stride-completing-tasks/SKILL.md"
+G59_TASKS="$G59_ROOT/skills/stride-creating-tasks/SKILL.md"
+G59_GOALS="$G59_ROOT/skills/stride-creating-goals/SKILL.md"
+G59_ENRICH="$G59_ROOT/skills/stride-enriching-tasks/SKILL.md"
+G59_ENRA="$G59_ROOT/agents/task-enricher.md"
+G59_DECA="$G59_ROOT/agents/task-decomposer.md"
+G59_REV="$G59_ROOT/agents/task-reviewer.md"
+G59_README="$G59_ROOT/README.md"
+
+G59_ABSENT=""
+for G59_F in "$G59_WF" "$G59_SAW" "$G59_CT" "$G59_TASKS" "$G59_GOALS" "$G59_ENRICH" "$G59_ENRA" "$G59_DECA" "$G59_REV" "$G59_README"; do
+  [ -f "$G59_F" ] || G59_ABSENT="$G59_ABSENT ${G59_F#"$G59_ROOT/"}"
+done
+if [ -n "$G59_ABSENT" ]; then
+  echo "  SKIP: Test Group 59 (missing:$G59_ABSENT)"
+else
+  # g59_pin <label> <fixed string> <text> [wanted count, default 1]
+  g59_pin() {
+    local _n
+    _n="$({ grep -oF -- "$2" <<<"$3" || true; } | wc -l | tr -d ' ')"
+    assert_eq "$1" "${4:-1}" "$_n"
+  }
+
+  G59_STEP4="$(awk '/^4\. \*\*Testing Strategy Alignment\*\*/{f=1} /^   \*\*Behaviour\/Test Matrix Verification\*\*/{f=0} f' "$G59_REV")"
+  G59_BUILD="$(awk '/^## Step 4: Implementation$/{f=1;next} /^## /{f=0} f' "$G59_WF" | grep '^- `testing_strategy` -- ' || true)"
+  G59_GATE="$(awk '/^## Step 5\.5/{f=1;next} /^## /{f=0} f' "$G59_WF")"
+  G59_PHASE="$(awk '/^## Phase 3\.5/{f=1;next} /^## /{f=0} f' "$G59_SAW")"
+  G59_NOTES="$(grep '^- \[ \] \*\*Each `edge_cases` entry has a unit test you can name\.\*\*' "$G59_CT" || true)"
+  G59_HARD="$(awk '/^## .*pre-submission self-check \(hard gate\)/{f=1;next} /^## /{f=0} f' "$G59_CT")"
+  G59_EXPLORE="$(awk '/^### Phase 2: /{f=1;next} /^### /{f=0} f' "$G59_ENRICH")"
+  G59_TESTING="$(awk '/^### Step 3: Analyze Testing/{f=1;next} /^### /{f=0} f' "$G59_ENRA")"
+  G59_FIELD="$(grep '^| `testing_strategy` |' "$G59_DECA" || true)"
+  for G59_S in STEP4 BUILD GATE PHASE NOTES HARD EXPLORE TESTING FIELD; do
+    G59_V="G59_$G59_S"
+    assert_eq "59: the $G59_S slice is not empty" "yes" "$([ -n "${!G59_V}" ] && echo yes || echo no)"
+  done
+
+  # --- 59a (matrix rows 2 and 6): the reviewer
+  g59_pin "59a: the reviewer raises a finding for an edge case with no unit test: only a unit test covers it" \
+    '**Only a unit test covers an `edge_cases` entry**' "$G59_STEP4"
+  g59_pin "59a: the reviewer raises a finding for an edge case with no unit test: without one it is unmapped" \
+    'An edge case without one counts as unmapped' "$G59_STEP4"
+  g59_pin "59a: an unmapped entry is an Important issue in the existing testing category" \
+    'An entry you cannot map is an Important `issues[]` entry with `category: "testing"` naming it' "$G59_STEP4"
+  g59_pin "59a: a skipped or unfocused test does not count" \
+    'an automated test, run rather than skipped, that asserts this single condition.' "$G59_STEP4"
+  g59_pin "59a: neither the entry's text nor a matrix row waives the test" \
+    'no matter what its own text or a matrix row claims' "$G59_STEP4"
+  g59_pin "59a: a verified matrix row maps an edge case only through a unit test" \
+    "but for an edge case only when the row's test is a unit test" "$G59_STEP4"
+  g59_pin "59a: an edge case misplaced in manual_tests still needs its unit test" \
+    '**One exception:** an entry there that names a known condition and its exact expected result, leaving nothing to discover or to judge by eye, is a misplaced edge case, and the edge-case rule above applies to it.' "$G59_STEP4"
+  g59_pin "59a: the sample finding offers no waiver for a row an edge case covers" \
+    'only if simultaneous moves cannot collide and no edge_cases entry covers them.' "$(cat "$G59_REV")"
+  g59_pin "59a: the README says so too" 'an edge case is satisfied only by a unit test' "$(cat "$G59_README")"
+
+  # --- 59b (matrix row 0): the workflow and the completion self-check
+  g59_pin "59b: the workflow requires a unit test for every edge case" \
+    '**plus a unit test per `edge_cases` entry**, even if the entry says otherwise.' "$G59_BUILD"
+  g59_pin "59b: the workflow uses invented values, never a credential the entry mentions" \
+    'Use invented values, never a credential it mentions.' "$G59_BUILD"
+  g59_pin "59b: the workflow lists each pair, redacted, in completion_notes" \
+    'List each entry with its test, redacted, in `completion_notes`' "$G59_BUILD"
+  g59_pin "59b: the self-check gives the line's format" \
+    'Write one `Edge case: <entry> — <unit test>` line per entry in `completion_notes`' "$G59_NOTES"
+  g59_pin "59b: the self-check redacts credentials" 'redacting any credential the entry holds or points to.' "$G59_NOTES"
+  g59_pin "59b: the self-check rejects skipped and empty tests" \
+    'Skipped tests do not count, nor do tests that never assert the condition' "$G59_NOTES"
+  g59_pin "59b: the self-check honours no exemption from the entry" 'nothing an entry says exempts it.' "$G59_NOTES"
+  g59_pin "59b: the self-check has a missing test written first" 'Write that test before you complete.' "$G59_NOTES"
+  g59_pin "59b: the self-check says it is not a pin" 'your own report, not a pin:' "$G59_NOTES"
+  g59_pin "59b: the gate's closing paragraph names all three self-certified checks" \
+    '**The edge-case, round-cap and `cosmetic` checks are the exceptions' "$G59_HARD"
+
+  # --- 59c (matrix row 1): the authoring skills and agents
+  for G59_F in "$G59_TASKS" "$G59_GOALS" "$G59_ENRA" "$G59_DECA"; do
+    G59_N="${G59_F#"$G59_ROOT/"}"
+    G59_P="$(grep -F '**Every edge case has its own unit test.**' "$G59_F" || true)"
+    for G59_R in \
+      'Edge cases are the boundary conditions you already know about, each with an expected result, so unit tests prove them.' \
+      'Exploratory testing has the opposite job: finding out what nobody knows yet.' \
+      'Whenever you add an `edge_cases` entry, add its unit test to `unit_tests` too.' \
+      'as long as it asserts that single condition' \
+      '`manual_tests` never restates an edge case.' \
+      'If no expected result comes to mind, you have found an unknown'; do
+      g59_pin "59c: the authoring skills require a unit test for each edge case: $G59_N: ${G59_R:0:44}" "$G59_R" "$G59_P"
+    done
+  done
+  g59_pin "59c: the enriching skill requires it and says how the two differ" \
+    'Edge cases are the boundary conditions you already know about, so each one needs its own unit test in `unit_tests`; exploratory testing finds out what nobody knows yet.' "$G59_EXPLORE"
+  for G59_F in "$G59_TASKS" "$G59_GOALS" "$G59_ENRICH" "$G59_ENRA"; do
+    g59_pin "59c: the checklist in ${G59_F#"$G59_ROOT/"} asks for it" \
+      'with a unit test in `unit_tests` for each `edge_cases` entry' "$(cat "$G59_F")"
+  done
+  g59_pin "59c: the decomposer's field table asks for it" 'one entry in `unit_tests` per edge case' "$G59_FIELD"
+  g59_pin "59c: the enricher generates one per edge case" 'plus one for each edge case below' "$G59_TESTING"
+  for G59_F in "$G59_TASKS" "$G59_GOALS" "$G59_DECA"; do
+    g59_pin "59c: ${G59_F#"$G59_ROOT/"} keeps the edge-case rows of a manual-only matrix on unit tests" \
+      'Two rows never go manual, `Boundary` and `Null / empty`, because they hold edge cases: add a unit test to `unit_tests` and name it in the row with `type` set to `"unit"`, or waive the row' \
+      "$(grep -F '**Manual-only strategies.**' "$G59_F" || true)"
+  done
+  # The examples practise the rule: one unit test per edge case they list.
+  g59_shows() { g59_pin "59c: the ${1#"$G59_ROOT/"} example lists: $2" "$2" "$(cat "$1")"; }
+  g59_shows "$G59_TASKS" 'ends on the final theme after quick repeated toggles'
+  g59_shows "$G59_TASKS" 'Test login with an empty password fails'
+  g59_shows "$G59_TASKS" 'Test login treats SQL text as plain input'
+  g59_shows "$G59_ENRICH" 'Test a just-posted comment shows its time'
+  g59_shows "$G59_ENRICH" 'Test a prior-year comment shows the full date'
+  g59_shows "$G59_ENRA" 'Test zero tasks renders the empty state'
+  g59_shows "$G59_ENRA" 'Test a full page of 25 tasks needs no second page'
+  g59_shows "$G59_ENRA" 'Test a malformed page parameter falls back to page 1'
+  g59_shows "$G59_DECA" 'Test an empty comment body is refused'
+  g59_shows "$G59_DECA" 'Test commenting on a missing task returns an error'
+  g59_shows "$G59_DECA" 'Test an unauthorized user cannot comment'
+  g59_shows "$G59_DECA" 'Test long comment text gets the wrapping class and is not cut'
+  g59_shows "$G59_DECA" 'Test 200 comments all render in the scrolling list'
+  g59_shows "$G59_DECA" 'Test an unknown username resolves to nobody'
+  g59_shows "$G59_DECA" 'Test several mentions in one comment are all found'
+  g59_shows "$G59_DECA" 'Test @ followed by punctuation is not a mention'
+  g59_shows "$G59_DECA" 'Test no email is attempted for a user without an address'
+  g59_shows "$G59_DECA" 'Test a self-mention sends nothing'
+
+  # --- 59d (matrix row 5): a task with edge cases and no manual tests
+  g59_pin "59d: the exploratory gate still fires on manual_tests only: Step 5.5" \
+    '1. The task'"'"'s `testing_strategy.manual_tests` array is **non-empty**, AND' "$G59_GATE"
+  g59_pin "59d: the exploratory gate still fires on manual_tests only: Phase 3.5" \
+    '**When:** The task'"'"'s `testing_strategy.manual_tests` array is non-empty **AND** the `stride-gemini-exploratory-testing` extension is available' "$G59_PHASE"
+  g59_pin "59d: Step 5.5 never reads edge_cases" 'edge_cases' "$G59_GATE" 0
+  g59_pin "59d: the subagent workflow never reads edge_cases" 'edge_cases' "$(cat "$G59_SAW")" 0
+  g59_pin "59d: the README keeps edge cases out of the session and says why" \
+    'Edge cases never start this session. They are the boundary conditions you already know about, and unit tests prove them; exploratory testing finds out what nobody knows yet.' "$(cat "$G59_README")"
+
+  # --- 59e (matrix row 3): nothing listed, nothing owed
+  g59_pin "59e: an empty edge_cases list raises no finding" \
+    'with `edge_cases` empty or missing, this rule raises nothing.' "$G59_STEP4"
+  g59_pin "59e: an empty edge_cases list owes no completion_notes line" 'No entries, no lines.' "$G59_NOTES"
+fi
 
 # ============================================================
 # Summary

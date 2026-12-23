@@ -253,12 +253,14 @@ When depending on EXISTING tasks already in the system:
 **The five review_queue-scored fields are the minimum bar for every nested task:**
 
 - `acceptance_criteria` — newline-separated string; the implementing agent's definition of done. **Blank → empty pill on the review_queue.**
-- `testing_strategy` — object with `unit_tests`, `integration_tests`, `manual_tests` arrays. **Empty arrays → empty pill on the review_queue.**
+- `testing_strategy` — object with `unit_tests`, `integration_tests`, `manual_tests` arrays, with a unit test in `unit_tests` for each `edge_cases` entry. **Empty arrays → empty pill on the review_queue.**
 - `security_considerations` — array of strings naming the security implications to address (or an explicit "None — …" reason). **Empty array → empty pill on the review_queue.**
 - `pitfalls` — array of "don't do X" strings. **Empty array → empty pill on the review_queue.**
 - `patterns_to_follow` — newline-separated string with file references. **Blank → empty pill on the review_queue.**
 
 These five fields must be filled in on every nested task in the batch — the goal-level `description` does not satisfy any of them.
+
+**Every edge case has its own unit test.** Edge cases are the boundary conditions you already know about, each with an expected result, so unit tests prove them. Exploratory testing has the opposite job: finding out what nobody knows yet. Whenever you add an `edge_cases` entry, add its unit test to `unit_tests` too. Any automated test run by the project's test command will do, whatever layer it exercises, as long as it asserts that single condition; if the condition exists only over a live connection, have the test start a local server. `manual_tests` never restates an edge case. If no expected result comes to mind, you have found an unknown: phrase it as a `manual_tests` scenario and leave it out of `edge_cases`. None of this alters the shape of `testing_strategy`.
 
 **Cross-field consistency pass.** Nested tasks you write yourself, rather than receive from the `task-decomposer` agent, still owe the six checks that agent runs across each child's fields before returning them; Step 7 of `agents/task-decomposer.md` spells them out, so work through them for every nested task before the batch is sent.
 
@@ -278,7 +280,7 @@ Each nested task takes the same `behaviour_test_matrix` default as a flat task (
 - Each row names a **real test** in `test_name`, **or** is waived (`status: "not_applicable"` or an N/A `test_name`) and supplies a one-line `na_reason`. A row with neither is rejected.
 - A **non-empty** matrix must include at least one row for **every** one of the 7 categories; an absent or empty matrix passes, a partial one is rejected.
 
-**Manual-only strategies.** If `manual_tests` holds the only entries in a nested task's `testing_strategy`, ask whether those checks drive behaviour that this change introduces or modifies. When they do, write the matrix with `type` set to `"manual"` on each row and a `test_name` taken from one of the `manual_tests` entries. When they merely proof-read documentation, copy or configuration, leave the matrix out and give the reason.
+**Manual-only strategies.** If `manual_tests` holds the only entries in a nested task's `testing_strategy`, ask whether those checks drive behaviour that this change introduces or modifies. When they do, write the matrix with `type` set to `"manual"` on each row and a `test_name` taken from one of the `manual_tests` entries. Two rows never go manual, `Boundary` and `Null / empty`, because they hold edge cases: add a unit test to `unit_tests` and name it in the row with `type` set to `"unit"`, or waive the row if the change really has no such condition. When they merely proof-read documentation, copy or configuration, leave the matrix out and give the reason.
 
 **Leaving it out needs a reason.** Only a nested task with nothing testable in it, such as a change to docs, copy or config alone, goes without a matrix, and its `description` explains the omission in a single sentence — for instance `No behaviour_test_matrix: this change edits documentation only, so it has no behaviour to test.` A matrix that is simply missing, with no reason given, looks like something forgotten.
 

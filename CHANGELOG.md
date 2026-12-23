@@ -23,6 +23,13 @@ The audit also found **zero** GitHub releases without a matching tag, so the rec
 
 ## [Unreleased]
 
+### Changed
+
+- **A unit test for every edge case** (W3354, a port of the unit-test half of stride W3346). Edge cases are boundary conditions already known, so unit tests prove them; exploratory testing finds out what nobody knows yet. `stride-workflow` Step 4 now asks for a unit test per `edge_cases` entry, written with invented values, and `completion_notes` pairs each entry with its test. The self-check in `stride-completing-tasks` covers those lines.
+- `agents/task-reviewer.md` treats an edge case without a unit test as unmapped, which is an Important `testing` issue. Before, any kind of test or a verified matrix row was enough. Neither the entry's own text nor a matrix row can waive the test, and an empty list makes this rule raise nothing. An edge case misplaced in `manual_tests` is held to the same rule, and the sample finding offers a waiver only for a row no edge case covers. No block key was added and `schema_version` stays at 1.7.
+- `stride-creating-tasks`, `stride-creating-goals`, `stride-enriching-tasks`, `agents/task-enricher.md` and `agents/task-decomposer.md` tell authors to list a unit test for each edge case, and their checklists and examples follow. In a manual-only strategy the `Boundary` and `Null / empty` matrix rows name a unit test or are waived.
+- The exploratory testing gate did not move: only `manual_tests` opens it. Test Group 59 (bash) and Test Group 30 (PowerShell) pin this and the rules above.
+
 ## [1.61.0] - 2026-12-22
 
 Hook outcomes, a port of stride W3280 (W3284). The step events shipped in 1.60.0.

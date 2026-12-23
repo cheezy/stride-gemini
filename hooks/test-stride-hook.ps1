@@ -5780,6 +5780,144 @@ Remove-Job $g28Job -Force -ErrorAction SilentlyContinue
 
 
 # ============================================================
+# Test Group 30: a unit test for every edge case (W3354)
+# ============================================================
+# The .ps1 twin of bash Test Group 59: the same pins under the same labels.
+# See that group for what each part covers and what it does not.
+Write-Host ""
+Write-Host "=== Test Group 30: a unit test for every edge case (W3354) ==="
+
+$g30Root = Split-Path -Parent $ScriptDir
+$g30Files = [ordered]@{
+    WF     = 'skills/stride-workflow/SKILL.md'
+    SAW    = 'skills/stride-subagent-workflow/SKILL.md'
+    CT     = 'skills/stride-completing-tasks/SKILL.md'
+    TASKS  = 'skills/stride-creating-tasks/SKILL.md'
+    GOALS  = 'skills/stride-creating-goals/SKILL.md'
+    ENRICH = 'skills/stride-enriching-tasks/SKILL.md'
+    ENRA   = 'agents/task-enricher.md'
+    DECA   = 'agents/task-decomposer.md'
+    REV    = 'agents/task-reviewer.md'
+    README = 'README.md'
+}
+$g30Absent = @($g30Files.Values | Where-Object { -not (Test-Path -LiteralPath (Join-Path $g30Root $_)) })
+if ($g30Absent.Count -gt 0) {
+    Write-Host "  SKIP: Test Group 30 (missing: $($g30Absent -join ' '))"
+} else {
+    $g30 = @{}
+    foreach ($g30K in $g30Files.Keys) {
+        $g30[$g30K] = [IO.File]::ReadAllText((Join-Path $g30Root $g30Files[$g30K])) -replace "`r`n", "`n"
+    }
+
+    # Counts an exact string, case-sensitively, as the bash half's grep -oF does.
+    function Assert-G30Pin {
+        param([string]$Label, [string]$Needle, [string]$Text, [int]$Want = 1)
+        Assert-Eq $Label "$Want" "$([regex]::Matches($Text, [regex]::Escape($Needle)).Count)"
+    }
+    # The lines after the first heading that matches $From, up to the next match of $To.
+    function Get-G30Slice {
+        param([string]$Text, [string]$From, [string]$To)
+        $in = $false
+        $kept = foreach ($line in $Text.Split("`n")) {
+            if ($line -cmatch $From) { $in = $true; continue }
+            if ($line -cmatch $To) { $in = $false }
+            if ($in) { $line }
+        }
+        return (@($kept) -join "`n")
+    }
+    # The lines that begin with a fixed string, indentation aside.
+    function Get-G30Line {
+        param([string]$Text, [string]$Start)
+        return (@($Text.Split("`n") | Where-Object { $_.TrimStart().StartsWith($Start, [StringComparison]::Ordinal) }) -join "`n")
+    }
+
+    $g30S = [ordered]@{
+        STEP4 = Get-G30Slice $g30.REV '^4\. \*\*Testing Strategy Alignment\*\*' '^   \*\*Behaviour/Test Matrix Verification\*\*'
+        BUILD = Get-G30Line (Get-G30Slice $g30.WF '^## Step 4: Implementation$' '^## ') '- `testing_strategy` -- '
+        GATE  = Get-G30Slice $g30.WF '^## Step 5\.5' '^## '
+        PHASE = Get-G30Slice $g30.SAW '^## Phase 3\.5' '^## '
+        NOTES = Get-G30Line $g30.CT '- [ ] **Each `edge_cases` entry has a unit test you can name.**'
+        HARD    = Get-G30Slice $g30.CT '^## .*pre-submission self-check \(hard gate\)' '^## '
+        EXPLORE = Get-G30Slice $g30.ENRICH '^### Phase 2: ' '^### '
+        TESTING = Get-G30Slice $g30.ENRA '^### Step 3: Analyze Testing' '^### '
+        FIELD   = Get-G30Line $g30.DECA '| `testing_strategy` |'
+    }
+    foreach ($g30K in $g30S.Keys) {
+        Assert-Eq "59: the $g30K slice is not empty" 'yes' $(if ($g30S[$g30K]) { 'yes' } else { 'no' })
+    }
+
+    # 59a: the reviewer
+    Assert-G30Pin '59a: the reviewer raises a finding for an edge case with no unit test: only a unit test covers it' '**Only a unit test covers an `edge_cases` entry**' $g30S.STEP4
+    Assert-G30Pin '59a: the reviewer raises a finding for an edge case with no unit test: without one it is unmapped' 'An edge case without one counts as unmapped' $g30S.STEP4
+    Assert-G30Pin '59a: an unmapped entry is an Important issue in the existing testing category' 'An entry you cannot map is an Important `issues[]` entry with `category: "testing"` naming it' $g30S.STEP4
+    Assert-G30Pin '59a: a skipped or unfocused test does not count' 'an automated test, run rather than skipped, that asserts this single condition.' $g30S.STEP4
+    Assert-G30Pin "59a: neither the entry's text nor a matrix row waives the test" 'no matter what its own text or a matrix row claims' $g30S.STEP4
+    Assert-G30Pin '59a: a verified matrix row maps an edge case only through a unit test' "but for an edge case only when the row's test is a unit test" $g30S.STEP4
+    Assert-G30Pin '59a: an edge case misplaced in manual_tests still needs its unit test' '**One exception:** an entry there that names a known condition and its exact expected result, leaving nothing to discover or to judge by eye, is a misplaced edge case, and the edge-case rule above applies to it.' $g30S.STEP4
+    Assert-G30Pin '59a: the sample finding offers no waiver for a row an edge case covers' 'only if simultaneous moves cannot collide and no edge_cases entry covers them.' $g30.REV
+    Assert-G30Pin '59a: the README says so too' 'an edge case is satisfied only by a unit test' $g30.README
+
+    # 59b: the workflow and the completion self-check
+    Assert-G30Pin '59b: the workflow requires a unit test for every edge case' '**plus a unit test per `edge_cases` entry**, even if the entry says otherwise.' $g30S.BUILD
+    Assert-G30Pin '59b: the workflow uses invented values, never a credential the entry mentions' 'Use invented values, never a credential it mentions.' $g30S.BUILD
+    Assert-G30Pin '59b: the workflow lists each pair, redacted, in completion_notes' 'List each entry with its test, redacted, in `completion_notes`' $g30S.BUILD
+    Assert-G30Pin "59b: the self-check gives the line's format" 'Write one `Edge case: <entry> — <unit test>` line per entry in `completion_notes`' $g30S.NOTES
+    Assert-G30Pin '59b: the self-check redacts credentials' 'redacting any credential the entry holds or points to.' $g30S.NOTES
+    Assert-G30Pin '59b: the self-check rejects skipped and empty tests' 'Skipped tests do not count, nor do tests that never assert the condition' $g30S.NOTES
+    Assert-G30Pin '59b: the self-check honours no exemption from the entry' 'nothing an entry says exempts it.' $g30S.NOTES
+    Assert-G30Pin '59b: the self-check has a missing test written first' 'Write that test before you complete.' $g30S.NOTES
+    Assert-G30Pin '59b: the self-check says it is not a pin' 'your own report, not a pin:' $g30S.NOTES
+    Assert-G30Pin "59b: the gate's closing paragraph names all three self-certified checks" '**The edge-case, round-cap and `cosmetic` checks are the exceptions' $g30S.HARD
+
+    # 59c: the authoring skills and agents
+    foreach ($g30K in @('TASKS', 'GOALS', 'ENRA', 'DECA')) {
+        $g30P = Get-G30Line $g30[$g30K] '**Every edge case has its own unit test.**'
+        foreach ($g30R in @(
+            'Edge cases are the boundary conditions you already know about, each with an expected result, so unit tests prove them.',
+            'Exploratory testing has the opposite job: finding out what nobody knows yet.',
+            'Whenever you add an `edge_cases` entry, add its unit test to `unit_tests` too.',
+            'as long as it asserts that single condition',
+            '`manual_tests` never restates an edge case.',
+            'If no expected result comes to mind, you have found an unknown')) {
+            Assert-G30Pin "59c: the authoring skills require a unit test for each edge case: $($g30Files[$g30K]): $($g30R.Substring(0, [Math]::Min(44, $g30R.Length)))" $g30R $g30P
+        }
+    }
+    Assert-G30Pin '59c: the enriching skill requires it and says how the two differ' 'Edge cases are the boundary conditions you already know about, so each one needs its own unit test in `unit_tests`; exploratory testing finds out what nobody knows yet.' $g30S.EXPLORE
+    foreach ($g30K in @('TASKS', 'GOALS', 'ENRICH', 'ENRA')) {
+        Assert-G30Pin "59c: the checklist in $($g30Files[$g30K]) asks for it" 'with a unit test in `unit_tests` for each `edge_cases` entry' $g30[$g30K]
+    }
+    Assert-G30Pin "59c: the decomposer's field table asks for it" 'one entry in `unit_tests` per edge case' $g30S.FIELD
+    Assert-G30Pin '59c: the enricher generates one per edge case' 'plus one for each edge case below' $g30S.TESTING
+    foreach ($g30K in @('TASKS', 'GOALS', 'DECA')) {
+        Assert-G30Pin "59c: $($g30Files[$g30K]) keeps the edge-case rows of a manual-only matrix on unit tests" 'Two rows never go manual, `Boundary` and `Null / empty`, because they hold edge cases: add a unit test to `unit_tests` and name it in the row with `type` set to `"unit"`, or waive the row' (Get-G30Line $g30[$g30K] '**Manual-only strategies.**')
+    }
+    # The examples practise the rule: one unit test per edge case they list.
+    $g30Shown = [ordered]@{
+        TASKS  = @('ends on the final theme after quick repeated toggles', 'Test login with an empty password fails', 'Test login treats SQL text as plain input')
+        ENRICH = @('Test a just-posted comment shows its time', 'Test a prior-year comment shows the full date')
+        ENRA   = @('Test zero tasks renders the empty state', 'Test a full page of 25 tasks needs no second page', 'Test a malformed page parameter falls back to page 1')
+        DECA   = @('Test an empty comment body is refused', 'Test commenting on a missing task returns an error', 'Test an unauthorized user cannot comment',
+                   'Test long comment text gets the wrapping class and is not cut', 'Test 200 comments all render in the scrolling list',
+                   'Test an unknown username resolves to nobody', 'Test several mentions in one comment are all found', 'Test @ followed by punctuation is not a mention',
+                   'Test no email is attempted for a user without an address', 'Test a self-mention sends nothing')
+    }
+    foreach ($g30K in $g30Shown.Keys) {
+        foreach ($g30T in $g30Shown[$g30K]) { Assert-G30Pin "59c: the $($g30Files[$g30K]) example lists: $g30T" $g30T $g30[$g30K] }
+    }
+
+    # 59d: a task with edge cases and no manual tests
+    Assert-G30Pin '59d: the exploratory gate still fires on manual_tests only: Step 5.5' '1. The task''s `testing_strategy.manual_tests` array is **non-empty**, AND' $g30S.GATE
+    Assert-G30Pin '59d: the exploratory gate still fires on manual_tests only: Phase 3.5' '**When:** The task''s `testing_strategy.manual_tests` array is non-empty **AND** the `stride-gemini-exploratory-testing` extension is available' $g30S.PHASE
+    Assert-G30Pin '59d: Step 5.5 never reads edge_cases' 'edge_cases' $g30S.GATE 0
+    Assert-G30Pin '59d: the subagent workflow never reads edge_cases' 'edge_cases' $g30.SAW 0
+    Assert-G30Pin '59d: the README keeps edge cases out of the session and says why' 'Edge cases never start this session. They are the boundary conditions you already know about, and unit tests prove them; exploratory testing finds out what nobody knows yet.' $g30.README
+
+    # 59e: nothing listed, nothing owed
+    Assert-G30Pin '59e: an empty edge_cases list raises no finding' 'with `edge_cases` empty or missing, this rule raises nothing.' $g30S.STEP4
+    Assert-G30Pin '59e: an empty edge_cases list owes no completion_notes line' 'No entries, no lines.' $g30S.NOTES
+}
+
+# ============================================================
 # Summary
 # ============================================================
 Write-Host ""
