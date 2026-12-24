@@ -11343,7 +11343,7 @@ G57FLOW
   assert_contains "57i: SECURITY.md says the prompt is never read" "The prompt is never read." "$(cat "$SCRIPT_DIR/../SECURITY.md")"
   assert_eq "57i: the CHANGELOG names W3333 with stride W3273 and W3274 once" "1" \
     "$(grep -c 'W3333, a port of stride W3273 and W3274' "$SCRIPT_DIR/../CHANGELOG.md")"
-  assert_eq "57i: the CHANGELOG's top release is 1.62.0, matching gemini-extension.json" "1.62.0|1.62.0" \
+  assert_eq "57i: the CHANGELOG's top release is 1.63.0, matching gemini-extension.json" "1.63.0|1.63.0" \
     "$(grep -m1 -o '^## \[[0-9.]*\]' "$SCRIPT_DIR/../CHANGELOG.md" | tr -d '#[] ')|$G55_VER"
   assert_contains "57i: the completing skill writes the outcomes file" 'slurpfile oc "$GEMINI_PROJECT_DIR/.stride/.outcomes-<IDENTIFIER>.json"' \
     "$(cat "$SCRIPT_DIR/../skills/stride-completing-tasks/SKILL.md")"
