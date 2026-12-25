@@ -21,6 +21,20 @@ Why accepted rather than backfilled:
 
 The audit also found **zero** GitHub releases without a matching tag, so the record is incomplete in only this one direction.
 
+## [Unreleased]
+
+### Fixed
+
+- **A claim keeps its claim id when the command prints other text** (D516, a port of stride D511). The claim hook read the command's whole output as one JSON document, so a directory listing before the curl, or a line after it, lost the claim id, the `.stride/.task-<IDENTIFIER>.json` file and the attachments with no warning. Text before the reply also left the previous task's `TASK_ID` in `.stride-env-cache`. The claim then sent no heartbeats and no step events and could expire during the work. The hook now takes the one claim reply out of that call's own output, also when the host moved a large output to a file, and out of `llmContent` when the tool response has no `stdout`. It never uses an object inside a reply that lost its beginning or end, and the check that the reply's task is the one being recorded is unchanged. `stride-hook.ps1` does the same.
+- **A claim that ends without its id says so** (D516). When there is no reply, a cut-off one, a whole one with a cut-off object after it, two that differ, or one that repeats the claim id already stored, the hook adds one fixed line to its JSON result (`additionalContext` and `systemMessage`, and stderr when the `before_doing` section failed): what the claim loses and how to repair it. It quotes no reply text, token or URL, and never changes the exit code. An older server's reply with no `claim_id`, and a refused claim, print nothing. The line takes the place of `not proven to be the task this claim asked for` where both would have named one cause.
+- A command that only reads text naming the claim endpoint, such as a search of the docs, is no longer taken for a claim. It used to remove the held claim's id from `.stride-env-cache` (D516).
+- **A claim reply's `hook.env` block can no longer set the claim id or an unrelated variable** (D516). It is used only when the reply is proven to be the task the claim asked for, its keys must start with `TASK_`, `BOARD_`, `COLUMN_`, `GOAL_` or `AGENT_`, and `TASK_CLAIM_ID` is never taken from it. Before, a refused reply still set these in the `## before_doing` commands and in `.stride-env-cache`. Both halves do the same.
+- `stride-hook.ps1` no longer stops with an error, skipping `## before_doing`, when a claim's output is only a number or an empty object (D516).
+
+### Changed
+
+- `stride-claiming-tasks` says that the claim command prints nothing but the reply (D516).
+
 ## [1.63.0] - 2026-12-23
 
 ### Added

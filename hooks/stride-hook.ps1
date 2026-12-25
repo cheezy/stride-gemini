@@ -1791,10 +1791,23 @@ if ($Phase -eq 'pre') {
 $HookName = ''
 $StrideRoute = $null
 
+# (D516) Whether a command only READS text that names the claim endpoint. The
+# twin of gemini_claim_only_read, whose comment holds the reasons.
+function Test-ClaimOnlyRead {
+    param([string]$Text)
+    if ($Text.Length -gt 4096 -or $Text -match '[({`]|\\>') { return $false }
+    $readers = @('cd', 'echo', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'git', 'cat', 'sed', 'head', 'tail', 'less', 'wc', 'sort', 'ls', 'Get-Content', 'Select-String')
+    foreach ($part in ($Text.Replace('>&', ' ').Replace('&>', ' ') -split '[;|&\n]')) {
+        $word = ($part.Trim() -split '\s+')[0]
+        if ($word -and $readers -cnotcontains $word) { return $false }
+    }
+    return $true
+}
+
 switch ($Phase) {
     'post' {
         if ($Command -match '/api/tasks/claim') {
-            $HookName = 'before_doing'
+            if (-not (Test-ClaimOnlyRead -Text $Command)) { $HookName = 'before_doing' }
         } elseif ($Command -match '/api/tasks/[^/]+/mark_reviewed') {
             $HookName = 'after_review'
         } elseif ($Command -match '/api/tasks/[^/]+/complete') {
@@ -2622,6 +2635,288 @@ function Invoke-TaskAttachmentDownload {
     [Console]::Error.WriteLine(('stride: attachments {0}: {1} downloaded, {2} skipped, {3} failed' -f $stem, $ok, $sk, $fl))
 }
 
+# --- (D516) The claim reply inside a claim command's mixed output ---
+# The twin of the same section in stride-hook.sh, whose comments hold the
+# reasons: find the one claim reply in what THIS call printed, before anything
+# reads it, and warn when the claim ends without its id. Never reads a response
+# an earlier call saved.
+
+# Byte-identical to STRIDE_CLAIM_WARNING in stride-hook.sh.
+$script:StrideClaimWarning = "Stride: the hook could not save a claim id from this claim command. If the claim succeeded, it gets no heartbeats and no step events, so it can expire during the work, and its .stride/.task-<IDENTIFIER>.json may be missing. To repair it, append two lines to .stride-env-cache, TASK_ID='<data.id>' and TASK_CLAIM_ID='<claim_id>', with both values from this claim's own reply, only if each is a whole number (digits only). Next time, let the claim command print nothing but the reply."
+
+# Walks the object whose first key opens after part $Index of the text split on
+# `"`. Returns the part it closes in and the offset just past it; Part is 0
+# when it is not JSON and -1 when the text ends first.
+function Find-ClaimObjectEnd {
+    param([string[]]$Parts, [int]$Index)
+    $last = $Parts.Count - 1
+    $depth = 1
+    $k = $Index
+    while ($true) {
+        # A string: parts $k+1 on, up to the first quote that is not escaped.
+        for ($k++; $k -lt $last; $k++) {
+            if ($Parts[$k].IndexOf([char]10) -ge 0) { return @{ Part = 0; End = 0; At = $k } }
+            $slashes = $Parts[$k].Length - $Parts[$k].TrimEnd([char]92).Length
+            if ($slashes % 2 -eq 0) { break }
+        }
+        if ($k -ge $last) { return @{ Part = -1; End = 0; At = $k } }
+        $k++
+        $t = $Parts[$k]
+        if ($t -cnotmatch '\A[ \t\r\n]*[\]:,}]') {
+            $atEnd = ($k -eq $last -and $t -cmatch '\A[ \t\r\n]*\z')
+            return @{ Part = $(if ($atEnd) { -1 } else { 0 }); End = 0; At = $k }
+        }
+        for ($j = 0; $j -lt $t.Length; $j++) {
+            $c = $t[$j]
+            if ($c -eq '{' -or $c -eq '[') { $depth++ }
+            elseif ($c -eq '}' -or $c -eq ']') {
+                $depth--
+                if ($depth -eq 0) { return @{ Part = $k; End = $j + 1; At = $k } }
+            }
+            elseif ("-+0123456789.eEtrufalsn:, `t`r`n".IndexOf($c) -lt 0) { return @{ Part = 0; End = 0; At = $k } }
+        }
+        if ($k -ge $last) { return @{ Part = -1; End = 0; At = $k } }
+        if ($t -cnotmatch '[{,:\[][ \t\r\n]*\z') { return @{ Part = 0; End = 0; At = $k } }
+    }
+}
+
+# Every top-level JSON object in the text, raw, and whether one was broken.
+# An object inside a broken or cut-off one is never returned. CutAt is how many
+# objects came before the last broken one.
+function Get-ClaimJsonObject {
+    param([string]$Text)
+    $parts = $Text.Split([char]34)
+    $found = @()
+    $cut = $false
+    $cutAt = -1
+    $strict = $false
+    $spent = 0
+    $limit = 20 * $parts.Count
+    $i = 0
+    while ($i -lt $parts.Count - 1) {
+        $m = [regex]::Match($parts[$i], '\{[ \t\r\n]*\z')
+        if ($m.Success) {
+            $pre = $parts[$i].Substring(0, $m.Index)
+            $lineStart = if ($pre) { $pre.EndsWith("`n", [StringComparison]::Ordinal) } else { $i -eq 0 }
+            $nested = ($pre -cmatch '[:,\[][ \t\r\n]*\z' -and $pre -cmatch '\A[\]\[{},:+0-9.eEtrufalsn \t\r\n-]*\z')
+            if ($nested) { $strict = $true; $cut = $true; $cutAt = $found.Count }
+            elseif ($lineStart -or -not $strict) {
+                $end = Find-ClaimObjectEnd -Parts $parts -Index $i
+                if ($end.Part -gt 0 -and $parts[$end.Part].Substring($end.End) -cmatch '\A[ \t\r\n]*[\]},:]') {
+                    $strict = $true
+                    $cut = $true
+                    $cutAt = $found.Count
+                    $parts[$end.Part] = $parts[$end.Part].Substring($end.End)
+                    $i = $end.Part
+                    continue
+                }
+                if ($end.Part -gt 0) {
+                    $raw = @($parts[$i].Substring($m.Index))
+                    if ($end.Part - $i -gt 1) { $raw += $parts[($i + 1)..($end.Part - 1)] }
+                    $raw += $parts[$end.Part].Substring(0, $end.End)
+                    $found += ($raw -join '"')
+                    $parts[$end.Part] = $parts[$end.Part].Substring($end.End)
+                    $i = $end.Part
+                    continue
+                }
+                $strict = $true
+                $cut = $true
+                $cutAt = $found.Count
+                # A failed walk may read far, so stop once such walks have read
+                # the text 20 times over.
+                $spent += $end.At - $i
+                if ($spent -gt $limit) { break }
+            }
+        }
+        $i++
+    }
+    return @{ Objects = $found; Cut = $cut; CutAt = $cutAt }
+}
+
+# A named member of a parsed object, or $null when it is absent. The names are
+# piped because {} has none, and the comma keeps a one-item array an array.
+function Get-ClaimMember {
+    param($Object, [string]$Name)
+    if ($Object -isnot [PSCustomObject]) { return $null }
+    if (@($Object.PSObject.Properties | ForEach-Object { $_.Name }) -cnotcontains $Name) { return $null }
+    if ($Object.$Name -is [array]) { return , $Object.$Name }
+    return $Object.$Name
+}
+
+# Whether the object reports an error: a null, false or empty member does not.
+function Test-ClaimFailed {
+    param($Object)
+    foreach ($name in @('error', 'errors')) {
+        $v = Get-ClaimMember $Object $name
+        if ($null -eq $v -or (($v -is [bool] -or $v -is [string]) -and -not $v)) { continue }
+        if ($v -is [array] -and $v.Count -eq 0) { continue }
+        if ($v -is [PSCustomObject] -and @($v.PSObject.Properties).Count -eq 0) { continue }
+        return $true
+    }
+    return $false
+}
+
+function Test-ClaimNumber {
+    param($Value)
+    return (($Value -is [int]) -or ($Value -is [long]) -or ($Value -is [double]) -or ($Value -is [decimal]))
+}
+
+# Reads a claim command's whole output. Kind is one of reply (it carries a
+# claim_id), reply-old (an older server's), refused (the server's error body)
+# and unreadable; Raw is the JSON to keep; Clean says the output was that one
+# document and nothing else.
+function Get-ClaimOutputKind {
+    param([string]$Text)
+    $doc = $null
+    $clean = $false
+    if ($Text -and $Text.Trim()) { try { $doc = $Text | ConvertFrom-Json; $clean = $true } catch { $clean = $false } }
+    # The pipeline unwraps a one-item array, which jq does not read as a reply.
+    if ($clean -and $Text.TrimStart().StartsWith('[', [StringComparison]::Ordinal)) {
+        return @{ Kind = 'unreadable'; Raw = ''; Clean = $false; ClaimId = '' }
+    }
+    if ($clean) {
+        $kind = 'unreadable'
+        $dataId = Get-ClaimMember (Get-ClaimMember $doc 'data') 'id'
+        $bareId = Get-ClaimMember $doc 'id'
+        $cid = Get-ClaimMember $doc 'claim_id'
+        if ($null -ne $cid -and ($null -ne $dataId -or $null -ne $bareId)) { $kind = 'reply' }
+        elseif ($null -ne $dataId) { $kind = 'reply-old' }
+        elseif ($null -eq $bareId -and $null -eq $cid -and (Test-ClaimFailed $doc)) { $kind = 'refused' }
+        return @{ Kind = $kind; Raw = $Text; Clean = $true; ClaimId = [string]$cid }
+    }
+    # Mixed output is judged more strictly than a lone document; see the bash
+    # twin. The same reply printed twice is one reply, and an error body after
+    # the reply means the reply is not this call's.
+    $none = @{ Kind = 'unreadable'; Raw = ''; Clean = $false; ClaimId = '' }
+    $scan = Get-ClaimJsonObject -Text $Text
+    $reply = $null
+    $replyKey = ''
+    $replyAt = 0
+    $at = 0
+    $lastError = $null
+    $refusedLast = $false
+    foreach ($raw in $scan.Objects) {
+        $at++
+        $o = $null
+        $refusedLast = $false
+        try { $o = $raw | ConvertFrom-Json } catch { continue }
+        $id = Get-ClaimMember (Get-ClaimMember $o 'data') 'id'
+        $cid = Get-ClaimMember $o 'claim_id'
+        if ((Test-ClaimNumber $id) -and
+            ((Test-ClaimNumber $cid) -or ((Get-ClaimMember (Get-ClaimMember $o 'hook') 'name') -ceq 'before_doing'))) {
+            $key = "$id $cid"
+            if ($null -ne $reply -and $key -cne $replyKey) { return $none }
+            if ($null -eq $reply) {
+                $replyKey = $key
+                $replyAt = $at
+                $reply = @{ Kind = $(if ($null -eq $cid) { 'reply-old' } else { 'reply' }); Raw = $raw; Clean = $false; ClaimId = [string]$cid }
+            }
+            $lastError = $null
+        } elseif ($null -eq $cid -and (Test-ClaimFailed $o)) {
+            $lastError = $raw
+            $refusedLast = $true
+        }
+    }
+    # A broken object after the reply may be this call's own reply, cut off, and
+    # the whole one an earlier claim's: see claim_cut_after in the bash twin.
+    if ($null -ne $reply) { if ($null -eq $lastError -and $scan.CutAt -lt $replyAt) { return $reply } else { return $none } }
+    if ($refusedLast -and -not $scan.Cut) { return @{ Kind = 'refused'; Raw = $lastError; Clean = $false; ClaimId = '' } }
+    return $none
+}
+
+# The file the host moved this call's large output to, or ''. Only a notice that
+# OPENS the output is believed; its words are read as loosely as
+# the claim branch's Shape 4 reads them.
+function Get-ClaimPersistedOutputFile {
+    param([string]$Text)
+    foreach ($line in ($Text -split "`n")) {
+        if ($line -cmatch '\A[ \t]*(<persisted-output>)?[ \t\r]*\z') { continue }
+        if ($line -match '\A[^/\\]*saved to[^/\\]*?(/.*?|[A-Za-z]:[\\/].*?)"?[ \t\r]*\z') {
+            $path = $Matches[1]
+            if (Test-Path -LiteralPath $path -PathType Leaf) { return $path }
+        }
+        return ''
+    }
+    return ''
+}
+
+# Sets $script:ClaimOutputKind and returns the hook input to use from here on:
+# the same input, or one holding the claim reply alone when other text
+# surrounded it. The identity gate is untouched and still decides; a reply read
+# out of a saved-output file sets $script:ClaimFromFile, because the input then
+# no longer shows the notice that makes the gate ask for a named identifier.
+$script:ClaimOutputKind = ''
+$script:ClaimFromFile = $false
+$script:ClaimWarningDue = $false
+$script:ClaimProven = $false
+function Convert-ClaimHookInput {
+    param([string]$InputJson)
+    $script:ClaimOutputKind = 'unreadable'
+    $in = $InputJson | ConvertFrom-Json
+    $resp = Get-ClaimMember $in 'tool_response'
+    $out = $resp
+    # Moved: the reply is not where the claim branch below looks for it.
+    $moved = $false
+    if ($resp -is [PSCustomObject]) {
+        if (@($resp.PSObject.Properties | ForEach-Object { $_.Name }) -ccontains 'stdout') { $out = $resp.stdout; $moved = ($out -isnot [string]) }
+        # Gemini's documented shape; see the bash twin.
+        elseif ((Get-ClaimMember $resp 'llmContent') -is [string]) { $out = $resp.llmContent; $moved = $true }
+    }
+    $text = ''
+    if ($out -is [string]) { $text = $out }
+    elseif ($null -ne $out) { $text = $out | ConvertTo-Json -Depth 100 -Compress -WarningAction SilentlyContinue }
+    # No output still goes through the claim branch, which clears the earlier
+    # claim's id from the cache.
+    if (-not $text) {
+        $in | Add-Member -Force -NotePropertyName 'tool_response' -NotePropertyValue ([PSCustomObject]@{ stdout = '' })
+        return ($in | ConvertTo-Json -Depth 100 -Compress -WarningAction SilentlyContinue)
+    }
+    $file = Get-ClaimPersistedOutputFile -Text $text
+    if ($file) {
+        $script:ClaimFromFile = $true
+        $moved = $true
+        $text = [IO.File]::ReadAllText($file, [Text.Encoding]::UTF8)
+    }
+    $found = Get-ClaimOutputKind -Text $text
+    if ($found.Kind -ceq 'reply') {
+        # A new claim always has a new id: the cached one means the command
+        # printed an earlier claim's reply and none of its own.
+        $known = (Read-HeartbeatCache).ClaimId
+        if ($known -and $known -ceq $found.ClaimId) { $found = @{ Kind = 'unreadable'; Raw = ''; Clean = $false; ClaimId = '' } }
+    }
+    if ($found.Clean) {
+        $script:ClaimOutputKind = $found.Kind
+        if (-not $moved) { return $InputJson }
+    }
+    $in.tool_response = [PSCustomObject]@{ stdout = $found.Raw }
+    $new = $in | ConvertTo-Json -Depth 100 -Compress -WarningAction SilentlyContinue
+    $script:ClaimOutputKind = $found.Kind
+    return $new
+}
+
+# Whether this claim ends without its id in the env cache.
+function Test-ClaimIdLost {
+    param([string]$ClaimId)
+    if ($script:ClaimOutputKind -ceq 'reply-old' -or $script:ClaimOutputKind -ceq 'refused') { return $false }
+    return (-not ($ClaimId -and (Read-HeartbeatCache).ClaimId -ceq $ClaimId))
+}
+
+# The section's JSON with the warning added at its root, or the warning alone
+# when no section printed.
+function Add-ClaimWarningJson {
+    param([string]$SectionJson)
+    $head = '{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"' + $script:StrideClaimWarning +
+        '"},"systemMessage":"' + $script:StrideClaimWarning + '"'
+    if ($SectionJson.StartsWith('{', [StringComparison]::Ordinal)) { return ($head + ',' + $SectionJson.Substring(1)) }
+    return ($head + '}')
+}
+
+# First take the claim reply out of whatever else the command printed, so every
+# reader below, the server's hook env included, sees that reply alone.
+if ($Phase -eq 'post' -and $HookName -eq 'before_doing') {
+    try { $RawInput = Convert-ClaimHookInput -InputJson $RawInput } catch { $script:ClaimOutputKind = 'unreadable' }
+}
+
 # --- Environment variable caching ---
 # After a successful claim (before_doing), extract task metadata from the API
 # response and cache it. All subsequent hooks load the cache so .stride.md
@@ -2630,9 +2925,12 @@ function Invoke-TaskAttachmentDownload {
 if ($HookName -eq 'before_doing') {
     try {
         $json = $RawInput | ConvertFrom-Json
-        $response = $json.tool_response
+        $response = Get-ClaimMember $json 'tool_response'
         if ($response) {
             $taskJson = $null
+            # Piped, not .Properties.Name, which throws on an object with no
+            # members in strict mode and skipped this whole block (D516).
+            $responseProps = @($response.PSObject.Properties | ForEach-Object { $_.Name })
             # (W2463) The raw text $taskJson was parsed from, for the task
             # file; $null when tool_response arrived as an object (Shape 3).
             $taskRawText = $null
@@ -2640,11 +2938,12 @@ if ($HookName -eq 'before_doing') {
             $taskFromPersisted = $false
             # (W3252, port of stride W3188) The root object of THIS call's own
             # response (shapes 1-3), where claim_id sits beside `data`. Shape 4
-            # (the persisted file) never sets it, as the bash twin does not.
+            # never sets it: a persisted reply that can be read is moved into
+            # stdout before this block (D516), as in the bash twin.
             $claimRoot = $null
 
             # Shape 1: host wraps API JSON inside tool_response.stdout as a string
-            if ($response -is [PSCustomObject] -and $response.PSObject.Properties.Name -contains 'stdout') {
+            if ($response -is [PSCustomObject] -and $responseProps -contains 'stdout') {
                 try {
                     $innerObj = $response.stdout | ConvertFrom-Json
                     # (W2463) Property reads guarded by name, as Shape 3 does:
@@ -2700,8 +2999,7 @@ if ($HookName -eq 'before_doing') {
             # object) throws, which would otherwise abort the whole caching block
             # before the persisted-output fallback and base-ref refresh run.
             if (-not $taskJson -and $response -is [PSCustomObject]) {
-                $responseProps = $response.PSObject.Properties.Name
-                if (($responseProps -contains 'data') -and $response.data -and $response.data.id) {
+                if (($responseProps -contains 'data') -and (Get-ClaimMember $response.data 'id')) {
                     $taskJson = $response.data
                     $claimRoot = $response
                 } elseif (($responseProps -contains 'id') -and $response.id) {
@@ -2720,7 +3018,7 @@ if ($HookName -eq 'before_doing') {
             # invoke, dot-source, or write to it.
             if (-not $taskJson) {
                 $notice = $null
-                if ($response -is [PSCustomObject] -and $response.PSObject.Properties.Name -contains 'stdout') {
+                if ($response -is [PSCustomObject] -and $responseProps -contains 'stdout') {
                     $notice = $response.stdout
                 } elseif ($response -is [string]) {
                     $notice = $response
@@ -2766,14 +3064,20 @@ if ($HookName -eq 'before_doing') {
             # anchor the diff at the PRE-pull commit and span another clone's
             # pulled work (D132/W1678). Invoke-FinalizeBeforeDoing writes the
             # base (and the dirty baseline) after the section finishes.
-            if ($taskJson) {
+            # A `data` list is no task: .id reads through it, so check the type (D516).
+            if ($taskJson -is [PSCustomObject]) {
                 # (W2463) The claimed task file - see the bash half's call site.
                 # In its own try, ahead of the cache write, so neither failure
                 # can skip the other's work.
                 try {
-                    if (-not (Test-ClaimIdentityProven -Task $taskJson -CommandText $Command -Require $taskFromPersisted)) {
-                        [Console]::Error.WriteLine('stride-hook: the claim response is not proven to be the task this claim asked for; not writing the task file')
+                    if (-not (Test-ClaimIdentityProven -Task $taskJson -CommandText $Command -Require ($taskFromPersisted -or $script:ClaimFromFile))) {
+                        # (D516) Any other kind gets the claim warning below, which
+                        # also names the task file: one line for one cause.
+                        if ($script:ClaimOutputKind -ceq 'reply-old' -or $script:ClaimOutputKind -ceq 'refused') {
+                            [Console]::Error.WriteLine('stride-hook: the claim response is not proven to be the task this claim asked for; not writing the task file')
+                        }
                     } else {
+                        $script:ClaimProven = $true
                         # (W3252, port of stride W3188) The claim's claim_id,
                         # kept as TASK_CLAIM_ID for the heartbeat - from THIS
                         # call's own response, and only once it proved the
@@ -2833,12 +3137,12 @@ if ($HookName -eq 'before_doing') {
                 # strips any inherited TASK_BASE_REF / TASK_BASE_REF_TRUSTED.
                 # Quoted and flattened: see ConvertTo-EnvCacheValue.
                 $cacheLines = @(
-                    "TASK_ID=" + (ConvertTo-EnvCacheValue $taskJson.id)
-                    "TASK_IDENTIFIER=" + (ConvertTo-EnvCacheValue $taskJson.identifier)
-                    "TASK_TITLE=" + (ConvertTo-EnvCacheValue $taskJson.title)
-                    "TASK_STATUS=" + (ConvertTo-EnvCacheValue $taskJson.status)
-                    "TASK_COMPLEXITY=" + (ConvertTo-EnvCacheValue $taskJson.complexity)
-                    "TASK_PRIORITY=" + (ConvertTo-EnvCacheValue $taskJson.priority)
+                    "TASK_ID=" + (ConvertTo-EnvCacheValue (Get-ClaimMember $taskJson 'id'))
+                    "TASK_IDENTIFIER=" + (ConvertTo-EnvCacheValue (Get-ClaimMember $taskJson 'identifier'))
+                    "TASK_TITLE=" + (ConvertTo-EnvCacheValue (Get-ClaimMember $taskJson 'title'))
+                    "TASK_STATUS=" + (ConvertTo-EnvCacheValue (Get-ClaimMember $taskJson 'status'))
+                    "TASK_COMPLEXITY=" + (ConvertTo-EnvCacheValue (Get-ClaimMember $taskJson 'complexity'))
+                    "TASK_PRIORITY=" + (ConvertTo-EnvCacheValue (Get-ClaimMember $taskJson 'priority'))
                 )
                 if ($script:TaskClaimId -match '^[0-9]{1,18}\z') {
                     $cacheLines += "TASK_CLAIM_ID=" + (ConvertTo-ShSingleQuoted -Value $script:TaskClaimId)
@@ -2869,6 +3173,9 @@ if ($HookName -eq 'before_doing') {
     } catch {
         # Caching failure is non-fatal
     }
+
+    # (D516) Say so when this claim ends without its id: nothing else shows it.
+    try { $script:ClaimWarningDue = Test-ClaimIdLost -ClaimId $script:TaskClaimId } catch { $script:ClaimWarningDue = $true }
 
     # (W2144) Deliberately OUTSIDE the try/catch above: the three sibling
     # clears sit inside it, so an exception anywhere in the env-cache parse
@@ -3622,7 +3929,8 @@ function Test-AfterGoalInResponse {
 # hook env block the single source of truth for the variables the executor
 # exports. The functions below extract the `env` object from the hook entry of
 # an intercepted response (singular `.hook` on claim responses, `.hooks[]` on
-# /complete and /mark_reviewed), export every key into the Process environment
+# /complete and /mark_reviewed), export its keys (Get-HookEnvFromPayload says
+# which) into the Process environment
 # (inherited by the bash -c children that run the sections), and append it to
 # the env cache so follow-up agent commands (e.g. the after_goal PATCH) can
 # still read the values. Keys the server omits export as empty strings. Mirrors
@@ -3653,7 +3961,7 @@ function Get-ResponsePayload {
     $payload = $null
 
     # Shape 1: {"stdout":"<json>"} wrapper (Bash-tool host)
-    if ($resp -is [PSCustomObject] -and $resp.PSObject.Properties.Name -ccontains 'stdout') {
+    if ($resp -is [PSCustomObject] -and @($resp.PSObject.Properties | ForEach-Object { $_.Name }) -ccontains 'stdout') {
         try { $payload = $resp.stdout | ConvertFrom-Json } catch { $payload = $null }
     }
 
@@ -3998,14 +4306,19 @@ function Write-LoopStateForCompletion {
 # reach a bash -c child via the environment and the cache loader is
 # line-based. HOOK_NAME is excluded (the executor routes on its own value; a
 # cached HOOK_NAME line would misroute later invocations). TASK_BASE_REF is
-# excluded (client-only diff anchor owned by the claim branch).
+# excluded (client-only diff anchor owned by the claim branch), and so is
+# TASK_CLAIM_ID, which only the claim branch checks and sets. A claim's reply is
+# held to the server's own key names (D516): see extract_hook_env in the bash
+# twin.
 function Get-HookEnvFromPayload {
     param($Payload, [string]$HookEntryName)
 
     $envMap = [ordered]@{}
     if ($null -eq $Payload) { return $envMap }
 
-    $payloadProps = $Payload.PSObject.Properties.Name
+    # Piped: a number or {} has no .Properties.Name, and strict mode then ended
+    # the hook before its section (D516).
+    $payloadProps = @($Payload.PSObject.Properties | ForEach-Object { $_.Name })
     $entries = @()
     if (($payloadProps -contains 'hooks') -and $Payload.hooks) {
         $entries += @($Payload.hooks)
@@ -4024,7 +4337,8 @@ function Get-HookEnvFromPayload {
         foreach ($prop in $envObj.PSObject.Properties) {
             $key = $prop.Name
             if ($key -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { continue }
-            if ($key -eq 'HOOK_NAME' -or $key -eq 'TASK_BASE_REF') { continue }
+            if ($key -eq 'HOOK_NAME' -or $key -eq 'TASK_BASE_REF' -or $key -eq 'TASK_CLAIM_ID') { continue }
+            if ($HookEntryName -eq 'before_doing' -and ($key -cnotmatch '^(TASK|BOARD|COLUMN|GOAL|AGENT)_' -or $key -eq 'TASK_BASE_REF_TRUSTED')) { continue }
             $envMap[$key] = [string]$prop.Value
         }
         break
@@ -4087,7 +4401,7 @@ function Set-AfterGoalEnv {
     # id in the same response's data object IS the goal id.
     if (-not $envMap['GOAL_ID'] -and $null -ne $Payload) {
         $parentId = $null
-        $payloadProps = $Payload.PSObject.Properties.Name
+        $payloadProps = @($Payload.PSObject.Properties | ForEach-Object { $_.Name })
         if (($payloadProps -contains 'data') -and $Payload.data -and
             ($Payload.data.PSObject.Properties.Name -contains 'parent_id')) {
             $parentId = $Payload.data.parent_id
@@ -4108,7 +4422,10 @@ $afterGoalRouted = $false
 $responsePayload = $null
 if ($Phase -eq 'post') {
     $responsePayload = Get-ResponsePayload -InputJson $RawInput
-    Set-HookEnv -EnvMap (Get-HookEnvFromPayload -Payload $responsePayload -HookEntryName $HookName)
+    # A claim reply the identity gate refused sets nothing here either (D516).
+    if ($HookName -ne 'before_doing' -or $script:ClaimProven) {
+        Set-HookEnv -EnvMap (Get-HookEnvFromPayload -Payload $responsePayload -HookEntryName $HookName)
+    }
 }
 
 # (W1094 parity, ported in W1095) Verify-and-retry the changed_files upload
@@ -4184,7 +4501,21 @@ $routeTarget = $null
 try { $routeTarget = Get-GeminiStepCompleteTarget -Cmd $Command } catch { }
 if ($routeTarget) { $StrideRoute = @{ Endpoint = 'complete'; TaskId = $routeTarget.TaskId } }
 
-$primaryRc = Invoke-StrideSection -Section $HookName
+# (D516) A claim that lost its id adds one fixed line for the agent. Stdout is
+# one JSON document, so the line joins the section's, which prints straight to
+# [Console]::Out and is held here for that. The host reads that JSON only when
+# the hook exits 0, so a failed section also puts the line on stderr. It never
+# changes the exit code.
+if ($script:ClaimWarningDue) {
+    $claimStdout = [Console]::Out
+    $claimHeld = New-Object System.IO.StringWriter
+    [Console]::SetOut($claimHeld)
+    try { $primaryRc = Invoke-StrideSection -Section $HookName } finally { [Console]::SetOut($claimStdout) }
+    [Console]::Out.Write((Add-ClaimWarningJson -SectionJson $claimHeld.ToString().Trim()) + "`n")
+    if ($primaryRc -ne 0) { [Console]::Error.WriteLine('stride-hook: ' + $script:StrideClaimWarning) }
+} else {
+    $primaryRc = Invoke-StrideSection -Section $HookName
+}
 
 # (D142) Capture TASK_BASE_REF only now — AFTER ## before_doing ran its
 # `git pull` / branch checkout — so the base is the post-pull branch point.

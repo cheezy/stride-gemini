@@ -2294,6 +2294,275 @@ extract_response_payload() {
   printf '%s' "$_payload"
 }
 
+# --- (D516) The claim reply inside a claim command's mixed output ---
+# A port of stride D511. A claim command can print more than the reply: a
+# directory listing before the curl, an `echo` after it, a `-w` status code. The
+# claim branch reads this call's output as ONE JSON document, so any other text
+# used to lose the claim id, the task file and the attachments without a word.
+# These helpers find the reply in that output before anything reads it. They
+# read only what THIS call printed (or the file the host itself moved that
+# output to), never a response an earlier call saved. claim_json_objects and
+# classify_claim_output are stride's functions byte for byte.
+
+# One line, fixed text: it never quotes the reply, the token or the URL. Kept
+# byte-identical to $script:StrideClaimWarning in stride-hook.ps1. It names both
+# ids because this port has no saved response to take TASK_ID from: with no
+# reply, the cache still holds the previous task's.
+STRIDE_CLAIM_WARNING="Stride: the hook could not save a claim id from this claim command. If the claim succeeded, it gets no heartbeats and no step events, so it can expire during the work, and its .stride/.task-<IDENTIFIER>.json may be missing. To repair it, append two lines to .stride-env-cache, TASK_ID='<data.id>' and TASK_CLAIM_ID='<claim_id>', with both values from this claim's own reply, only if each is a whole number (digits only). Next time, let the claim command print nothing but the reply."
+
+# Prints every top-level JSON object in the text on stdin, raw, one per line,
+# and a line `!cut` when an object is broken or never closes. The text is read
+# as records separated by `"`, so string contents are skipped whole and only the
+# short runs between strings are walked: linear in the size of the output.
+#
+# The output is untrusted, and a task's own text can hold JSON shaped like a
+# claim reply, so an object INSIDE a broken or cut-off one must never be taken
+# for a top-level one. In JSON a nested object always follows `:`, `,` or `[`,
+# with nothing but JSON punctuation back to the last string, and is always
+# followed by `,`, `]` or `}`. An object with either mark is refused, wherever
+# the output starts, so a reply that lost its beginning gives nothing. After one
+# refusal only an object at the start of a line counts.
+#
+# A newline between tokens becomes a space, which JSON treats the same; every
+# number and string keeps its own bytes. jq judges the result, not this scan.
+claim_json_objects() {
+  LC_ALL=C awk '
+    BEGIN { RS = "\""; FS = "\001" }
+    { P[NR] = $0 }
+    # Whether the string part k ends in an escaped quote.
+    function escaped(k,   n, t) {
+      t = P[k]; n = length(t)
+      while (n > 0 && substr(t, n, 1) == "\\") n--
+      return (length(t) - n) % 2
+    }
+    # Walks the object whose first key opens after part i. Returns the part it
+    # closes in (and the offset in ENDPOS), 0 when it is not JSON, -1 when the
+    # text ends first. k, a global, is left at the last part it read.
+    function walk(i,   d, j, n, c, t) {
+      d = 1; k = i
+      while (1) {
+        # A string: parts k+1 on, up to the first quote that is not escaped.
+        for (k++; k < N; k++) {
+          if (index(P[k], "\n")) return 0
+          if (!escaped(k)) break
+        }
+        if (k >= N) return -1
+        k++
+        t = P[k]
+        if (t !~ /^[ \t\r\n]*[]:,}]/) return (k == N && t ~ /^[ \t\r\n]*$/) ? -1 : 0
+        n = length(t)
+        for (j = 1; j <= n; j++) {
+          c = substr(t, j, 1)
+          if (c == "{" || c == "[") d++
+          else if (c == "}" || c == "]") { if (--d == 0) { ENDPOS = j; return k } }
+          else if (c !~ /[-+0-9.eEtrufalsn:, \t\r\n]/) return 0
+        }
+        if (k >= N) return -1
+        if (t !~ /[{,:[][ \t\r\n]*$/) return 0
+      }
+    }
+    function flat(t) { gsub(/[\r\n]/, " ", t); return t }
+    END {
+      N = NR; i = 1; strict = 0
+      while (i < N) {
+        if (match(P[i], /[{][ \t\r\n]*$/)) {
+          pre = substr(P[i], 1, RSTART - 1); from = RSTART
+          line_start = (pre == "") ? (i == 1) : (substr(pre, length(pre), 1) == "\n")
+          nested = (pre ~ /(:|,|\[)[ \t\r\n]*$/ && pre ~ /^[][{},:+0-9.eEtrufalsn \t\r\n-]*$/)
+          if (nested) { strict = 1; print "!cut" }
+          else if (line_start || !strict) {
+            r = walk(i)
+            if (r > 0 && substr(P[r], ENDPOS + 1) ~ /^[ \t\r\n]*[]},:]/) {
+              strict = 1; print "!cut"
+              P[r] = substr(P[r], ENDPOS + 1); i = r
+              continue
+            }
+            if (r > 0) {
+              printf "%s", flat(substr(P[i], from))
+              for (j = i + 1; j < r; j++) printf "\"%s", flat(P[j])
+              printf "\"%s\n", flat(substr(P[r], 1, ENDPOS))
+              P[r] = substr(P[r], ENDPOS + 1); i = r
+              continue
+            }
+            strict = 1
+            print "!cut"
+            # A failed walk may read far, so stop once such walks have read
+            # the text 20 times over: it holds no reply worth the time.
+            spent += k - i
+            if (spent > 20 * N) exit
+          }
+        }
+        i++
+      }
+    }
+  ' 2>/dev/null
+}
+
+# Reads a claim command's whole output on stdin. The first line of the result
+# is one word, and the raw JSON follows for the first three:
+#   reply       a claim reply that carries a claim_id
+#   reply-old   a claim reply with none (an older server)
+#   refused     the server's error body: nothing was claimed
+#   unreadable  no reply, a cut-off one, or two that differ
+# A leading `clean ` says the output was that one document and nothing else.
+classify_claim_output() {
+  local _text _kind
+  _text=$(cat)
+  # An error member that is null, false or empty reports no error. A bare task
+  # (`jq .data`) lost its claim id on the way here; an older server never sent
+  # one, but does wrap the task in `data`.
+  _kind=$(printf '%s' "$_text" | jq -rs '
+    def failed: [.error, .errors] | any(. != null and . != false and . != "" and . != [] and . != {});
+    if length != 1 then "mixed"
+    else .[0]
+      | if type != "object" then "unreadable"
+        elif ((.data? | objects | .id) // .id) != null and .claim_id != null then "reply"
+        elif ((.data? | objects | .id) // null) != null then "reply-old"
+        elif .id == null and .claim_id == null and failed then "refused"
+        else "unreadable" end
+    end' 2>/dev/null) || _kind="mixed"
+  if [ "$_kind" != "mixed" ]; then
+    printf 'clean %s\n%s' "$_kind" "$_text"
+    return 0
+  fi
+  # Mixed output is judged more strictly than a lone document: only the
+  # envelope a claim answers with counts, so a bare task or another endpoint's
+  # response printed beside it does not. The same reply printed twice is one
+  # reply. An error body after the reply means the reply is not this call's.
+  # Refused needs that body to come last: what follows one may be a retry.
+  printf '%s' "$_text" | claim_json_objects | jq -Rnr '
+    def failed: [.error, .errors] | any(. != null and . != false and . != "" and . != [] and . != {});
+    [inputs | . as $raw
+      | if $raw == "!cut" then {cut: true}
+        else (try fromjson catch {}) | objects
+          | if (.data | type) == "object" and (.data.id | type) == "number"
+               and ((.claim_id | type) == "number"
+                    or ((.hook | type) == "object" and .hook.name == "before_doing"))
+            then {raw: $raw, reply: true, key: [.data.id, .claim_id]}
+            elif .claim_id == null and failed then {raw: $raw, err: true}
+            else {other: true} end
+        end] as $all
+    | [$all[] | select(.reply)] as $r
+    | ([$all[] | select(.reply or .err)] | last // {}) as $last
+    | if ($r | length) > 0 and ($r | map(.key) | unique | length) == 1 and ($last.err | not)
+      then (if $r[0].key[1] == null then "reply-old" else "reply" end), $r[0].raw
+      elif ($r | length) == 0 and ($all | last // {}).err and ([$all[] | select(.cut)] | length) == 0
+      then "refused", $last.raw
+      else "unreadable" end' 2>/dev/null || printf 'unreadable\n'
+}
+
+# Prints the path of the file the host moved this call's large output to, or
+# nothing. Only a notice that OPENS the output is believed: the same words
+# further down are something the command printed. The words themselves are read
+# as loosely as the claim branch's Shape 4 reads them.
+claim_persisted_output_file() {
+  local _path
+  _path=$(printf '%s\n' "$1" | LC_ALL=C awk '
+    /^[ \t\r]*$/ || /^[ \t]*<persisted-output>[ \t\r]*$/ { next }
+    { i = index($0, "/")
+      if (i && tolower(substr($0, 1, i - 1)) ~ /saved to/) {
+        $0 = substr($0, i); sub(/"?[ \t\r]*$/, ""); print }
+      exit }' 2>/dev/null)
+  [ -n "$_path" ] && [ -f "$_path" ] && printf '%s' "$_path"
+  return 0
+}
+
+# Replaces this call's output in $INPUT with $1, one JSON document or nothing,
+# so every later reader sees that alone. Fails without touching $INPUT. Never
+# call it in a pipeline: the subshell would keep the new $INPUT to itself.
+set_claim_output() {
+  local _new
+  _new=$({ printf '%s\n' "$INPUT"; printf '%s' "$1" | jq -Rs .; } | jq -cs \
+    'if length == 2 then .[1] as $out | .[0] | .tool_response = {stdout: $out} else error("input") end' 2>/dev/null) || return 1
+  [ -n "$_new" ] && INPUT="$_new"
+}
+
+# Whether a broken object follows the reply $2 in the text $1. That object may
+# be this call's own reply, cut off, and $2 an earlier one printed before it.
+claim_cut_after() {
+  { printf '%s\n' "$2"; printf '%s' "$1" | claim_json_objects | jq -Rr .; } | LC_ALL=C awk '
+    NR == 1 { reply = $0; next }
+    $0 == reply { seen = 1; next }
+    seen && $0 == "!cut" { cut = 1 }
+    END { exit !cut }' 2>/dev/null
+}
+
+# Sets CLAIM_OUTPUT_KIND to one of classify_claim_output's words and, when the
+# reply was surrounded by other text, leaves $INPUT holding the reply alone.
+# The identity gate in the claim branch is untouched and still decides whether
+# the reply's task is the one being recorded. A reply read out of a saved-output
+# file also sets CLAIM_FROM_FILE, because $INPUT then no longer shows the notice
+# that makes the gate ask for an identifier the command itself named.
+CLAIM_OUTPUT_KIND=""
+CLAIM_FROM_FILE=false
+normalize_claim_output() {
+  local _text _file _found _kind _raw _known _moved=""
+  CLAIM_OUTPUT_KIND="unreadable"
+  CLAIM_FROM_FILE=false
+  [ "${HAS_JQ:-false}" = "true" ] || return 0
+  # Gemini documents tool_response as {llmContent, returnDisplay, error?}
+  # (docs/HOOK_RESEARCH.md), with no stdout: the command's output is then inside
+  # llmContent, among the host's own words.
+  _text=$(printf '%s' "$INPUT" | jq -r '.tool_response | objects
+    | if has("stdout") then empty else .llmContent | strings end' 2>/dev/null)
+  if [ -n "$_text" ]; then _moved=true; else _text=$(extract_response_payload "$INPUT"); fi
+  [ -n "$_text" ] || return 0
+  _file=$(claim_persisted_output_file "$_text")
+  if [ -n "$_file" ]; then
+    CLAIM_FROM_FILE=true
+    _moved=true
+    _text=$(cat "$_file" 2>/dev/null) || return 0
+  fi
+  _found=$(printf '%s' "$_text" | classify_claim_output)
+  _kind=${_found%%$'\n'*}
+  _raw=${_found#*$'\n'}
+  case "$_kind" in
+    reply | "clean reply")
+      # A new claim always has a new id. The id the cache already holds means
+      # the command printed an earlier claim's reply and none of its own.
+      _known=$(stride_heartbeat_read_cache | sed -n 2p)
+      if [ -n "$_known" ] && [ "$(printf '%s' "$_raw" | jq -r .claim_id 2>/dev/null)" = "$_known" ]; then
+        _kind="unreadable"
+      fi ;;
+  esac
+  case "$_kind" in
+    "clean "*)
+      CLAIM_OUTPUT_KIND=${_kind#clean }
+      # The whole output is one document already; it moves only when it was not
+      # where the claim branch looks.
+      [ -z "$_moved" ] || set_claim_output "$_raw" || :
+      return 0 ;;
+  esac
+  case "$_kind" in
+    reply | reply-old) if claim_cut_after "$_text" "$_raw"; then _kind="unreadable"; _raw=""; fi ;;
+    refused) ;;
+    *) _kind="unreadable"; _raw="" ;;
+  esac
+  # Several documents in one output read as one stream further down, which put
+  # two task ids in one cache value: with no reply to keep, nothing is kept.
+  set_claim_output "$_raw" || _kind="unreadable"
+  CLAIM_OUTPUT_KIND="$_kind"
+}
+
+# Whether this claim ends without its id in the env cache. An older server's
+# reply has none to save and a refused claim has nothing to report on.
+claim_id_was_lost() { # $1 = the claim id read from the reply, or empty
+  case "$CLAIM_OUTPUT_KIND" in reply-old | refused) return 1 ;; esac
+  [ -n "$1" ] && [ "$(stride_heartbeat_read_cache | sed -n 2p)" = "$1" ] && return 1
+  return 0
+}
+
+# Prints the section's JSON with the warning added at the root, or the warning
+# alone when no section printed. Spliced as text so it also works without jq.
+add_claim_warning_json() { # $1 = the section's JSON, or empty
+  local _head
+  _head='{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"'"$STRIDE_CLAIM_WARNING"'"},"systemMessage":"'"$STRIDE_CLAIM_WARNING"'"'
+  case "$1" in
+    "{"*) printf '%s,%s' "$_head" "${1#\{}" ;;
+    *) printf '%s}' "$_head" ;;
+  esac
+}
+
 # (W2144) Loop-state helpers, ported from the Claude Code original (W2123).
 #
 # Structurally keep response bodies, task free text and credentials out of the
@@ -3028,8 +3297,11 @@ record_loop_state_for_completion() {
 # the real injection vector. HOOK_NAME is excluded: the executor routes on
 # its own script-global and a cached HOOK_NAME line would misroute every
 # later invocation. TASK_BASE_REF is excluded: it is a client-only diff
-# anchor owned by the claim branch (W1086). Values go through jq's @sh so
-# embedded quotes and newlines cannot escape the single-quoting.
+# anchor owned by the claim branch (W1086). TASK_CLAIM_ID is excluded: only the
+# claim branch, which checks it, may set it (D516). A claim's reply is found
+# among other text, so its keys are held to the server's own names: any other,
+# PATH or BASH_ENV say, would change how the section runs. Values go through
+# jq's @sh so embedded quotes and newlines cannot escape the single-quoting.
 extract_hook_env() {
   local _payload="$1" _name="$2"
   [ "$HAS_JQ" = "true" ] || return 0
@@ -3044,7 +3316,8 @@ extract_hook_env() {
     | if type == "object" then . else {} end
     | to_entries[]
     | select(.key | test("^[A-Za-z_][A-Za-z0-9_]*$"))
-    | select(.key != "HOOK_NAME" and .key != "TASK_BASE_REF")
+    | select(.key != "HOOK_NAME" and .key != "TASK_BASE_REF" and .key != "TASK_CLAIM_ID")
+    | select($name != "before_doing" or ((.key | test("^(TASK|BOARD|COLUMN|GOAL|AGENT)_")) and .key != "TASK_BASE_REF_TRUSTED"))
     | .key + "=" + (.value | tostring | @sh)
   ' 2>/dev/null || true
 }
@@ -3931,10 +4204,38 @@ fi
 
 HOOK_NAME=""
 
+# (D516) Whether a command only READS text that names the claim endpoint, such
+# as a search of the docs. Routed as a claim, it took the held claim's id out of
+# the env cache, and now it would also warn about a claim that was never made.
+# True only when every command in it is a reader from the list. Quotes are not
+# parsed: a separator inside them only makes more pieces to check. A
+# parenthesis, a brace or a backtick can run a command inside a reader's own
+# arguments, so with one, as with anything else unsure, it is still a claim.
+# The twin of Test-ClaimOnlyRead. A subshell: its settings stay in it.
+gemini_claim_only_read() (
+  set -f
+  _nl='
+'
+  [ "${#1}" -le 4096 ] || exit 1
+  case "$1" in *[\(\{\`]* | *'\>'*) exit 1 ;; esac
+  # `2>&1` and `&> file` are redirects, not the `&` that ends a command.
+  _c=${1//>&/ }
+  _c=${_c//&>/ }
+  _c=${_c//[;|&]/$_nl}
+  while IFS= read -r _s; do
+    _s=${_s#"${_s%%[![:space:]]*}"}
+    case "${_s%%[[:space:]]*}" in
+      '' | cd | echo | grep | egrep | fgrep | rg | ag | git | cat | sed | head | tail | less | wc | sort | ls | Get-Content | Select-String) ;;
+      *) exit 1 ;;
+    esac
+  done <<< "$_c"
+  exit 0
+)
+
 case "$PHASE" in
   post)
     case "$COMMAND" in
-      */api/tasks/claim*)          HOOK_NAME="before_doing" ;;
+      */api/tasks/claim*)          gemini_claim_only_read "$COMMAND" || HOOK_NAME="before_doing" ;;
       */api/tasks/*/mark_reviewed*) HOOK_NAME="after_review" ;;
       */api/tasks/*/complete*)      HOOK_NAME="before_review" ;;
     esac
@@ -3963,6 +4264,14 @@ ATTACHMENT_TASK_JSON=""
 # environment can never post one.
 _step_tid=""
 _step_cid=""
+CLAIM_WARNING_DUE=false
+CLAIM_PROVEN=false
+
+# (D516) First take the claim reply out of whatever else the command printed, so
+# every reader below, the server's hook env included, sees that reply alone.
+if [ "$PHASE" = "post" ] && [ "$HOOK_NAME" = "before_doing" ]; then
+  normalize_claim_output
+fi
 
 if [ "$HOOK_NAME" = "before_doing" ]; then
   # (D142) This block refreshes IDENTITY only. TASK_BASE_REF is deliberately
@@ -3978,9 +4287,11 @@ if [ "$HOOK_NAME" = "before_doing" ]; then
   _task_from_persisted=""
   # (W3252, port of stride W3188) The root object of THIS call's own response
   # (shapes 1-3), where the claim's claim_id sits beside `data` and `hook`.
-  # Shape 4 (the persisted file) never sets it: the claim id is taken only from
-  # the call's own response, as stride takes it.
+  # Shape 4 never sets it. A persisted reply that can be read is moved into
+  # stdout before this block (D516, CLAIM_FROM_FILE) and arrives as Shape 1, so
+  # it keeps its claim id: the file is this call's own output.
   _claim_src=""
+  _claim_id=""
 
   if [ "$HAS_JQ" = "true" ]; then
   RESPONSE=$(echo "$INPUT" | jq -r '.tool_response // ""' 2>/dev/null || echo "")
@@ -4051,18 +4362,22 @@ if [ "$HOOK_NAME" = "before_doing" ]; then
     # named, because that file's path was read out of response text. The
     # identity check is this port's counterpart of stride's D226 gate.
     _task_file_need=""
-    [ -n "$_task_from_persisted" ] && _task_file_need="require"
+    if [ -n "$_task_from_persisted" ] || [ "$CLAIM_FROM_FILE" = "true" ]; then
+      _task_file_need="require"
+    fi
     # (W3252, port of stride W3188) The claim's claim_id, kept as TASK_CLAIM_ID
     # for the heartbeat. Taken only from THIS call's own response, and only once
     # the gate below has proved that response is the task TASK_ID will name, so
     # the cached pair can never be one task's id with another claim's id. An
     # older server sends none, and then no key is written and no heartbeat goes
     # out.
-    _claim_id=""
     if printf '%s' "$COMMAND" | claim_identity_proven "$TASK_JSON" "$_task_file_need"; then
+      CLAIM_PROVEN=true
       write_task_file "$TASK_JSON" > /dev/null
       _claim_id=$(printf '%s' "$_claim_src" | jq -r 'if (type == "object") and ((.claim_id | type) == "number") and .claim_id > 0 and ((.claim_id | floor) == .claim_id) then (.claim_id | tostring) else empty end' 2>/dev/null || true)
       case "$_claim_id" in '' | *[!0-9]*) _claim_id="" ;; esac
+      # At most 18 digits, as in the PowerShell twin.
+      [ "${#_claim_id}" -le 18 ] || _claim_id=""
       # (W3333) Only this proven branch sets the pair the step event names.
       if [ -n "$_claim_id" ]; then
         _step_tid=$(printf '%s' "$TASK_JSON" | jq -r 'if (.id | type) == "number" then (.id | tostring) else empty end' 2>/dev/null || true)
@@ -4072,7 +4387,11 @@ if [ "$HOOK_NAME" = "before_doing" ]; then
       # only here: a claim whose response is not proven downloads nothing.
       ATTACHMENT_TASK_JSON="$TASK_JSON"
     else
-      printf 'stride-hook: the claim response is not proven to be the task this claim asked for; not writing the task file\n' >&2
+      # (D516) Any other kind gets the claim warning below, which also names the
+      # task file: one line for one cause.
+      case "$CLAIM_OUTPUT_KIND" in
+        reply-old | refused) printf 'stride-hook: the claim response is not proven to be the task this claim asked for; not writing the task file\n' >&2 ;;
+      esac
     fi
 
     # Identity lines ONLY — no TASK_BASE_REF / TASK_BASE_REF_TRUSTED
@@ -4106,6 +4425,9 @@ if [ "$HOOK_NAME" = "before_doing" ]; then
       rm -f "$ENV_CACHE" 2>/dev/null || true
     fi
   fi
+
+  # (D516) Say so when this claim ends without its id: nothing else shows it.
+  if claim_id_was_lost "$_claim_id"; then CLAIM_WARNING_DUE=true; fi
 
   # A claim always opens a new task window: clear the previous task's snapshot,
   # upload state (W1094 — a stale 2xx would suppress the before_review self-heal
@@ -4156,7 +4478,10 @@ RESPONSE_PAYLOAD=""
 AFTER_GOAL_ROUTED=false
 if [ "$PHASE" = "post" ]; then
   RESPONSE_PAYLOAD=$(extract_response_payload "$INPUT")
-  apply_env_lines "$(extract_hook_env "$RESPONSE_PAYLOAD" "$HOOK_NAME")"
+  # A claim reply the identity gate refused sets nothing here either (D516).
+  if [ "$HOOK_NAME" != "before_doing" ] || [ "$CLAIM_PROVEN" = "true" ]; then
+    apply_env_lines "$(extract_hook_env "$RESPONSE_PAYLOAD" "$HOOK_NAME")"
+  fi
 fi
 
 # (W1094) Verify-and-retry the changed_files upload before the primary
@@ -4193,8 +4518,25 @@ if [ "$PHASE" = "post" ] && [ "$HOOK_NAME" = "before_doing" ] \
   stride_step_post_claim "$_step_tid" "$_step_cid" > /dev/null 2>&1 || :
 fi
 
-run_stride_section "$HOOK_NAME"
-PRIMARY_RC=$?
+# (D516) A claim that lost its id adds one fixed line for the agent. Stdout is
+# one JSON document, so the line joins the section's, held in a file rather than
+# in $(...), which would run the section in a subshell. The host reads that JSON
+# only when the hook exits 0, so a failed section also puts the line on stderr,
+# and so does one there was no file to hold. It never changes the exit code.
+_claim_out=""
+[ "$CLAIM_WARNING_DUE" != "true" ] || _claim_out=$(mktemp 2>/dev/null) || _claim_out=""
+if [ -n "$_claim_out" ]; then
+  run_stride_section "$HOOK_NAME" > "$_claim_out"
+  PRIMARY_RC=$?
+  printf '%s\n' "$(add_claim_warning_json "$(cat "$_claim_out" 2>/dev/null)")"
+  rm -f "$_claim_out" 2>/dev/null || true
+else
+  run_stride_section "$HOOK_NAME"
+  PRIMARY_RC=$?
+fi
+if [ "$CLAIM_WARNING_DUE" = "true" ] && { [ "$PRIMARY_RC" -ne 0 ] || [ -z "$_claim_out" ]; }; then
+  printf 'stride-hook: %s\n' "$STRIDE_CLAIM_WARNING" >&2
+fi
 
 # (D142) Capture TASK_BASE_REF only now — AFTER ## before_doing ran its
 # `git pull` / branch checkout — so the base is the post-pull branch point.

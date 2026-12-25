@@ -5386,6 +5386,308 @@ Assert-Eq "27m: break-it -- without the completed-marker symlink refusal, the ma
 Remove-Item -Force $g27Broken -ErrorAction SilentlyContinue
 Reset-G26
 
+# ============================================================
+# Test Group 31: D516 -- the claim id survives other text in the output
+# (a port of stride D511; mirrors bash Group 61)
+# ============================================================
+# Placed here, before Group 26's stand-in API stops, because it uses it. Every
+# case is one claim against a fresh project whose env cache names an EARLIER
+# claim (task 1). Only bash 61n covers a hook with no temp file, which this half
+# never makes, and only bash 61q the docs and the byte comparison of the halves.
+Write-Host ""
+Write-Host "=== Test Group 31: D516 the claim reply inside mixed output ==="
+Reset-G26
+
+$g31Reply = '{"data":{"id":4242,"identifier":"W9001","title":"say \"hi\" {\"data\":{\"id\":1}}","status":"in_progress","technical_details":{"n":1.50}},"hook":{"name":"before_doing","env":{"AGENT_NAME":"Gemini"}},"claim_id":777}'
+$g31ReplyOld = '{"data":{"id":4242,"identifier":"W9001","title":"hb","status":"in_progress"},"hook":{"name":"before_doing","env":{}}}'
+$g31Listing = "total 8`n-rw-r--r-- 1 u staff 5 Dec 24 .task-W1.json`n`"odd name {.txt"
+$g31Warning = "Stride: the hook could not save a claim id from this claim command. If the claim succeeded, it gets no heartbeats and no step events, so it can expire during the work, and its .stride/.task-<IDENTIFIER>.json may be missing. To repair it, append two lines to .stride-env-cache, TASK_ID='<data.id>' and TASK_CLAIM_ID='<claim_id>', with both values from this claim's own reply, only if each is a whole number (digits only). Next time, let the claim command print nothing but the reply."
+$g31WarnJson = '{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"' + $g31Warning + '"},"systemMessage":"' + $g31Warning + '"}'
+$g31Curl = "curl -sS -X POST $g26Api/api/tasks/claim -d @c.json | tee r.json"
+$g31Named = "curl -sS -X POST $g26Api/api/tasks/claim -d '{`"identifier`":`"W9001`"}'"
+
+# One claim: its hook result in $g31R, its env cache in $g31Cache. Returns
+# "exit code|cached ids|task files|warned", where warned is yes when stdout is
+# exactly the one warning document, no when it is empty, and in both cases
+# stderr is empty too.
+function Invoke-G31 {
+    param([string]$Stdout, [string]$Known = '1', [string]$Saved = '', [string]$Cmd = $g31Curl)
+    $script:g31D = New-G26Project 'g31'
+    [IO.File]::WriteAllText((Join-Path $g31D '.stride-env-cache'), "TASK_ID='1'`nTASK_IDENTIFIER='W1'`nTASK_CLAIM_ID='$Known'`n")
+    [IO.File]::WriteAllText((Join-Path $g31D '.stride/.loop-state.json'), "{}`n")
+    [IO.File]::WriteAllText((Join-Path $g31D '.stride/.step-sent.4242.777.claim'), '')
+    if ($Saved) { [IO.File]::WriteAllText((Join-Path $g31D '.stride/.last-api-response.json'), $Saved) }
+    $script:g31In = @{ session_id = 's'; tool_input = @{ command = $Cmd }; tool_response = @{ stdout = $Stdout } } | ConvertTo-Json -Compress -Depth 5
+    return (Invoke-G31Again)
+}
+function Invoke-G31Again {
+    $script:g31R = Invoke-HookScript -InputJson $g31In -Phase 'post' -ProjectDir $g31D
+    $script:g31Cache = [IO.File]::ReadAllText((Join-Path $g31D '.stride-env-cache'))
+    $ids = @($g31Cache -split "`r?`n" | Where-Object { $_ -cmatch '^TASK_(CLAIM_)?ID=' }) -join ' '
+    $files = @(Get-ChildItem -Force -LiteralPath (Join-Path $g31D '.stride') -Filter '.task-*' | ForEach-Object { $_.Name }) -join ' '
+    $both = $g31R.Stdout + '|' + $g31R.Stderr
+    $warned = if ($both -ceq "$g31WarnJson`n|") { 'yes' } elseif ($both -ceq '|') { 'no' } else { "other: $both" }
+    return "$($g31R.ExitCode)|$ids|$files|$warned"
+}
+function Get-G31TaskFile { Get-Content -Raw -LiteralPath (Join-Path $g31D '.stride/.task-W9001.json') -ErrorAction SilentlyContinue }
+function Get-G31Json { param([string]$Json, [string]$Key) return [regex]::Match($Json, '"' + $Key + '":\s*"?(\w+)').Groups[1].Value }
+function Get-G31Last { if (Test-Path -LiteralPath $g26Log) { Get-G26Last } else { [PSCustomObject]@{ path = ''; body = '{}' } } }
+
+$g31Saved = "0|TASK_ID='4242' TASK_CLAIM_ID='777'|.task-W9001.json|no"
+$g31Old = "0|TASK_ID='4242'|.task-W9001.json|no"
+$g31Lost = "0|TASK_ID='1'||yes"
+$g31Refused = "0|TASK_ID='1'||no"
+$g31Bare = "0|TASK_ID='4242'|.task-W9001.json|yes"
+$g31SavedFile = '{"data":{"id":5151,"identifier":"W9002","title":"old"},"hook":{"name":"before_doing"},"claim_id":888}'
+
+# 31a: a reply on its own behaves as before, and other text changes nothing.
+Assert-Eq "31a: Clean reply: a claim command that prints only the reply saves the claim id, the task and the task file" $g31Saved (Invoke-G31 $g31Reply)
+$g31CleanCache = $g31Cache
+$g31CleanTask = Get-G31TaskFile
+Assert-Contains "31a: Clean reply: the task file keeps numbers as sent" '"n":1.50' $g31CleanTask
+$null = Invoke-G31 "$g31Listing`n$g31Reply"
+Assert-Eq "31b: Text before: a listing before the reply gives the same env cache and task file" "$g31CleanCache|$g31CleanTask" "$g31Cache|$(Get-G31TaskFile)"
+$null = Invoke-G31 ''
+$g31In = '{"tool_input":{"command":"curl ' + $g26Api + '/api/tasks/claim"},"tool_response":' + $g31Reply + '}'
+Assert-Eq "31a: Clean reply: a tool response that is the reply object itself saves them too" $g31Saved (Invoke-G31Again)
+
+$g31Pretty = ($g31Reply | ConvertFrom-Json | ConvertTo-Json -Depth 10) -replace "`r", ''
+Assert-Eq "31a: Clean reply: the same reply indented saves the claim id, the task and the task file" $g31Saved (Invoke-G31 $g31Pretty)
+$g31Nested = '{"data":{"id":9,"identifier":"W9"},"claim_id":5,"hook":{"name":"before_doing"}}'
+$g31Holder = $g31Reply.Replace('"n":1.50', '"l":[{"b":"c"},' + $g31Nested + ']')
+$g31Plant = '{"data":{"id":4242,"identifier":"W9001","technical_details":{"data":{"id":9,"identifier":"W9"},"claim_id":5,"hook":{"name":"before_doing"}},"title":"cut he'
+$g31Cut = $g31Reply.Substring(0, $g31Reply.IndexOf('"hook"'))
+$g31Error = '{"error":"no_tasks"}'
+
+# 31b-31e and 31j: output that holds this call's own reply.
+foreach ($g31C in @(
+        @('31b: Text before: a directory listing before the reply', "$g31Listing`n$g31Reply"),
+        @('31b: Text before: an echoed line with braces and quotes before the reply', "claiming {`"W9001`"} with `"quotes`" and } braces {`n$g31Reply"),
+        @('31b: Text before: an exit code before the reply', "Exit code: 0`nOutput:`n$g31Reply"),
+        @("31b: Text before: a tag on the reply's own line", "say `"x`" [claim] $g31Reply"),
+        @('31b: Text before: an unfinished JSON file before the reply', "{`n  `"a`": 1,`n  `"b`": {`n$g31Reply"),
+        @('31c: Text after: an echoed line after the reply', "$g31Reply`ndone `"ok`" {`n"),
+        @("31c: Text after: a status code printed by curl -w on the reply's last line", "${g31Reply}200"),
+        @('31c: Text after: a status code on a line of its own', "$g31Reply`n200"),
+        @("31c: Text after: a shell tool's own exit line", "$g31Reply`n<exited with exit code 0>"),
+        @('31c: Text on both sides: an indented reply between two lines', "x`n$g31Pretty`nend"),
+        @('31d: Other JSON: a different JSON object before the reply', "{`"ok`":true}`n[1,2]`n$g31Reply"),
+        @("31d: Other JSON: another endpoint's response before the reply", "{`"data`":{`"id`":5,`"identifier`":`"W5`",`"title`":`"a task`"}}`n$g31Reply"),
+        @('31d: Other JSON: a bare task and an empty object before the reply', "{`"id`":5,`"identifier`":`"W5`"}`n{}`n$g31Reply"),
+        @('31d: Other JSON: a bare task and an empty object after the reply', "$g31Reply`n{}`n{`"id`":5,`"identifier`":`"W5`"}"),
+        @('31d: Other JSON: an object with a claim_id but no task id before the reply', "{`"data`":{`"n`":1},`"claim_id`":5}`n$g31Reply"),
+        @('31e: Same reply twice: a reply printed twice', "$g31Reply`n$g31Reply"),
+        @('31e: Same reply twice: with no line break between them', "$g31Reply$g31Reply"),
+        @('31e: Same reply twice: once indented and once not', "$g31Pretty`n$g31Reply"),
+        @('31g: a whole reply whose task text holds JSON shaped like another reply', "notes $g31Holder"),
+        @("31j: Stale reply: this call's own reply beside an earlier saved one", "$g31Listing`n$g31Reply", '1', $g31SavedFile),
+        @('31j: Stale reply: a claim id that only starts like the stored one', $g31Reply, '7770'))) {
+    Assert-Eq "$($g31C[0]) saves the claim id, the task and the task file" $g31Saved `
+        (Invoke-G31 $g31C[1] $(if ($g31C.Count -gt 2) { $g31C[2] } else { '1' }) $(if ($g31C.Count -gt 3) { $g31C[3] } else { '' }))
+}
+
+# 31d-31k: output with no usable reply. The last field is a response an earlier
+# call saved, which this port never reads.
+foreach ($g31C in @(
+        @('31d: Other JSON: an unrelated object alone', '{"ok":true}'),
+        @('31f: Two replies: two replies for different tasks', "$($g31Reply.Replace('4242', '5151'))`n$g31Reply"),
+        @('31f: Two replies: two replies with different claim ids for one task', "$g31Reply`n$($g31Reply.Replace('777', '778'))"),
+        @('31f: Two replies: one with a claim id and one without', "$g31Reply`n$g31ReplyOld"),
+        @('31g: Cut-off reply: a reply that lost its end', $g31Cut),
+        @('31g: Cut-off reply: a reply that lost its end around text shaped like a claim reply', $g31Plant),
+        @('31g: Cut-off reply: the same with text after the cut', "$g31Plant`nDone `"x`"`n"),
+        @("31g: Cut-off reply: a reply that lost its start, even when a task's own text holds JSON shaped like a claim reply,", $g31Plant.Substring($g31Plant.IndexOf('4242,') + 5)),
+        @('31g: Cut-off reply: a reply that lost its start before such text in a list', $g31Holder.Substring($g31Holder.IndexOf('"b":') + 4)),
+        @('31g: Cut-off reply: a reply that starts exactly at such text', $g31Holder.Substring($g31Holder.IndexOf($g31Nested))),
+        @('31g: Cut-off reply: a reply wrapped so that such text starts a line', $g31Holder.Replace($g31Nested, "`n$g31Nested").TrimEnd('}')),
+        @('31g: Cut-off reply: a reply inside a list', "[$g31Reply]"),
+        @('31g: Cut-off reply: a reply that lost both ends, the end right after such text,', "`"b`"},$g31Nested"),
+        @('31g: Cut-off reply: a reply with its middle left out before such text', "$g31Plant ... 120 characters omitted ... $g31Nested"),
+        @("31g: Cut-off reply: an earlier claim's whole reply before this one's cut-off reply", "$g31SavedFile`n$g31Cut"),
+        @('31g: Cut-off reply: the same with a planted reply and text after the cut', "$g31SavedFile`n$g31Plant`nDone `"x`"`n"),
+        @('31g: Cut-off reply: the same with no line break between them', "$g31SavedFile$g31Cut"),
+        @("31g: Cut-off reply: an older server's whole reply before a cut-off one", "$g31ReplyOld`n$($g31ReplyOld.Substring(0, $g31ReplyOld.IndexOf('"hook"')))"),
+        @('31g: Cut-off reply: an indented earlier reply, then a cut-off one and an empty object', "$($g31SavedFile.Replace(',', ",`n  "))`n$g31Cut`n{}"),
+        @('31g: thousands of unfinished objects, given up on rather than read to the end each time,', ("{`"a`":{`n" * 3000 + $g31Reply)),
+        @("31i: Refused claim: an earlier reply printed before this claim's error", "$g31Reply`n$g31Error"),
+        @('31i: Refused claim: an error followed by a retry that cannot be read', "$g31Error`n{`"id`":4242,`"claim_id`":777}"),
+        @('31i: Refused claim: an error after a cut-off reply', "$g31Plant`n$g31Error"),
+        @('31j: Stale reply: a response saved by an earlier call is never used for the claim id, so an empty output', '', '1', $g31SavedFile),
+        @('31j: Stale reply: a cut-off reply beside a saved whole copy', $g31Cut, '1', $g31Reply),
+        @('31j: Stale reply: a reply that repeats the claim id already stored', $g31Reply, '777'),
+        @('31j: Stale reply: the same among other text', "$g31Listing`n$g31Reply", '777'),
+        @('31k: No reply: empty output', ''),
+        @('31k: No reply: output with no JSON', 'could not resolve host'))) {
+    Assert-Eq "$($g31C[0]) saves no claim id or task file, and warns" $g31Lost `
+        (Invoke-G31 $g31C[1] $(if ($g31C.Count -gt 2) { $g31C[2] } else { '1' }) $(if ($g31C.Count -gt 3) { $g31C[3] } else { '' }))
+}
+foreach ($g31None in @('4242', 'true', 'null', '"text"', '{}', '[]', '{"data":[{"id":5}]}')) {
+    Assert-Eq "31k: No reply: output that is only $g31None saves no claim id or task file, and warns" $g31Lost (Invoke-G31 $g31None)
+    [IO.File]::WriteAllText((Join-Path $g31D '.stride.md'), "## before_doing`n``````bash`ntouch ran`n```````n")
+    $null = Invoke-G31Again
+    Assert-Eq "31k: No reply: and it neither stops the hook nor skips before_doing" '0|True|False' `
+        "$($g31R.ExitCode)|$(Test-Path (Join-Path $g31D 'ran'))|$(Test-Path (Join-Path $g31D '.stride/.loop-state.json'))"
+}
+Assert-Eq "31k: No reply: the task without its envelope saves the task but no claim id, and warns" $g31Bare `
+    (Invoke-G31 (($g31Reply | ConvertFrom-Json).data | ConvertTo-Json -Compress -Depth 5))
+foreach ($g31None in @('', ',"tool_response":{}')) {
+    $null = Invoke-G31 ''
+    [IO.File]::WriteAllText((Join-Path $g31D '.stride-env-cache'), "TASK_ID='1'`nTASK_CLAIM_ID='1'`n")
+    $g31In = '{"tool_input":{"command":"curl ' + $g26Api + '/api/tasks/claim"}' + $g31None + '}'
+    Assert-Eq "31k: No reply: an event with no output member [$g31None] saves no claim id or task file, and warns" $g31Lost (Invoke-G31Again)
+}
+
+# 31h: an older server's reply carries no claim_id.
+Assert-Eq "31h: Older server: a reply with no claim_id saves none and prints no warning" $g31Old (Invoke-G31 $g31ReplyOld)
+Assert-Eq "31h: Older server: the same reply among other text saves none and prints no warning" $g31Old (Invoke-G31 "$g31Listing`n$g31ReplyOld`n200")
+Assert-Eq "31h: Older server: nor does the same reply printed twice" $g31Old (Invoke-G31 "$g31ReplyOld`n$g31ReplyOld")
+
+# 31i: a refused claim.
+Assert-Eq "31i: Refused claim: an error body saves nothing and prints no warning" $g31Refused (Invoke-G31 $g31Error)
+Assert-Eq "31i: Refused claim: an error body as the last output saves none and prints no warning" $g31Refused (Invoke-G31 "$g31Listing`n${g31Error}409")
+Assert-Eq "31i: Refused claim: nor does a body with an errors member" $g31Refused (Invoke-G31 '{"errors":{"identifier":["is invalid"]}}')
+foreach ($g31None in @('null', '""', '[]', '{}', 'false')) {
+    $g31WithError = $g31Reply.Substring(0, $g31Reply.Length - 1) + ",`"error`":$g31None}"
+    Assert-Eq "31i: Refused claim: a reply whose error member is $g31None is still a successful claim" $g31Saved (Invoke-G31 $g31WithError)
+    Assert-Eq "31i: Refused claim: the same among other text" $g31Saved (Invoke-G31 "x`n$g31WithError`n{`"ok`":true,`"error`":$g31None}")
+    Assert-Eq "31i: Refused claim: an errors member of $g31None alone reports no refusal, so it warns" $g31Lost (Invoke-G31 "{`"errors`":$g31None}")
+}
+
+# 31l: output the host moved to a file.
+$g31Large = Join-Path $g26Dir 'large mixed.txt'
+$g31Whole = Join-Path $g26Dir 'large.txt'
+[IO.File]::WriteAllText($g31Large, "$g31Listing`n$g31Reply`n")
+[IO.File]::WriteAllText($g31Whole, $g31Reply)
+$g31Wrap = "<persisted-output>`nOutput too large (46.2KB). Full output saved to: "
+Assert-Eq "31l: Saved output: a listing and the reply in the file, and a command that names the task, saves them" $g31Saved (Invoke-G31 "$g31Wrap$g31Large`n`nPreview:`ntotal 8" '1' $g31SavedFile $g31Named)
+Assert-Eq "31l: Saved output: so does the reply alone in the file" $g31Saved (Invoke-G31 "$g31Wrap$g31Whole`n" '1' $g31SavedFile $g31Named)
+Assert-Eq "31l: Saved output: and a notice in other words" $g31Saved (Invoke-G31 "Output too large to read at once (46 KB). Saved to: $g31Large`nPreview:" '1' '' $g31Named)
+foreach ($g31F in @($g31Large, $g31Whole)) {
+    Assert-Eq "31l: Saved output: a command that names no identifier saves no claim id or task file, and warns" "0|TASK_ID='4242'||yes" (Invoke-G31 "$g31Wrap$g31F")
+    Assert-Eq "31l: Saved output: nor does one that names another task" "0|TASK_ID='4242'||yes" (Invoke-G31 "$g31Wrap$g31F" '1' '' $g31Named.Replace('W9001', 'W48'))
+}
+Assert-Eq "31l: Saved output: a notice the command printed itself, below other text, is not one" $g31Lost (Invoke-G31 "notes`nFull output saved to: $g31Whole" '1' '' $g31Named)
+Assert-Eq "31l: Saved output: nor is a notice that names no file" $g31Lost (Invoke-G31 "Full output saved to: $(Join-Path $g26Dir 'missing.txt')" '1' '' $g31Named)
+
+# 31m: the checks of the reply are unchanged.
+foreach ($g31Bad in @('0', '-3', '1.5', '"777"', '"777; rm -rf"', 'true', '[777]', '1234567890123456789', '1234567890123456789012')) {
+    Assert-Eq "31m: a claim_id of $g31Bad is not kept: the task is, and it warns" $g31Bare (Invoke-G31 $g31Reply.Replace('777', $g31Bad))
+}
+Assert-Eq "31m: a reply for a task the command did not name saves no claim id or task file, and warns" "0|TASK_ID='4242'||yes" `
+    (Invoke-G31 "$g31Listing`n$g31Reply" '1' '' $g31Named.Replace('W9001', 'W48'))
+$null = Invoke-G31 $g31ReplyOld '1' '' $g31Named.Replace('W9001', 'W48')
+Assert-Eq "31m: an older server's reply for such a task keeps the line that no task file was written" `
+    '|stride-hook: the claim response is not proven to be the task this claim asked for; not writing the task file' "$($g31R.Stdout)|$($g31R.Stderr.Trim())"
+
+# 31n: the warning is one fixed line, beside the section's own result.
+$g31State = Invoke-G31 "secret_reply_text $g26Token $g26Api"
+Assert-Eq "31n: Warning text: the warning holds no reply text, token or URL" "$g31Lost|False" ("$g31State|" + [string](($g31R.Stdout + $g31R.Stderr) -match "secret_reply_text|$g26Token|http|127\.0\.0\.1"))
+Assert-Eq "31n: Warning text: it carries no decision" 'hookSpecificOutput,systemMessage' (@([regex]::Matches($g31R.Stdout, '[{,]"(\w+)":[{"]') | ForEach-Object { $_.Groups[1].Value } | Where-Object { $_ -cne 'hookEventName' -and $_ -cne 'additionalContext' }) -join ',')
+foreach ($g31C in @(@('true', '0', 'success', ''), @('false', '2', 'failed', "stride-hook: $g31Warning"))) {
+    [IO.File]::WriteAllText((Join-Path $g31D '.stride.md'), "## before_doing`n``````bash`n$($g31C[0])`n```````n")
+    $null = Invoke-G31Again
+    Assert-Eq "31n: a section of '$($g31C[0])' keeps its result and exit code beside the warning" "$($g31C[1])|before_doing|$($g31C[2])|True|$($g31C[3])" `
+        "$($g31R.ExitCode)|$(Get-G31Json $g31R.Stdout 'hook')|$(Get-G31Json $g31R.Stdout 'status')|$($g31R.Stdout.Contains('"systemMessage":"' + $g31Warning + '"'))|$(@($g31R.Stderr -split "`r?`n" | Where-Object { $_ -match 'could not save' }) -join '')"
+}
+
+# The repair it names gives the claim its heartbeats back: the lines are taken
+# from the printed warning. A cut-off reply leaves the previous task's TASK_ID,
+# so it names both.
+$null = Invoke-G31 $g31Cut
+$g31Lines = @([regex]::Matches(($g31R.Stdout | ConvertFrom-Json).systemMessage, "[A-Z_]+='<[a-z_.]+>'") |
+    ForEach-Object { $_.Value.Replace('<data.id>', '4242').Replace('<claim_id>', '777') + "`n" })
+[IO.File]::AppendAllText((Join-Path $g31D '.stride-env-cache'), ($g31Lines -join ''))
+Remove-Item -Force (Join-Path $g31D '.stride/.heartbeat-last') -ErrorAction SilentlyContinue
+Reset-G26
+$null = Invoke-G26 $g31D
+$null = Wait-G26 1
+$g31L = Get-G31Last
+Assert-Eq "31n: Warning text: the repair it names brings the heartbeats back" '/api/tasks/4242/activity 777' "$($g31L.path) $(Get-G31Json $g31L.body 'claim_id')"
+
+# 31o (integration): the id reaches the step event and the heartbeat.
+$null = Invoke-G31 "$g31Listing`n$g31Reply`n200"
+Remove-Item -Force (Join-Path $g31D '.stride/.step-sent.4242.777.claim')
+[IO.File]::WriteAllText((Join-Path $g31D '.stride-env-cache'), "TASK_ID='1'`nTASK_CLAIM_ID='1'`n")
+Reset-G26
+$null = Invoke-G31Again
+$null = Wait-G26 1
+$g31L = Get-G31Last
+Assert-Eq "31o: a claim whose output has text before and after the reply sends its claim step event" 'claim 777' "$(Get-G31Json $g31L.body 'step') $(Get-G31Json $g31L.body 'claim_id')"
+Start-Sleep -Milliseconds 500
+Reset-G26
+Set-G26Stamp $g31D -61
+$null = Invoke-G26 $g31D
+$null = Wait-G26 1
+$g31L = Get-G31Last
+Assert-Eq "31o: and, run through the whole hook, is followed by a heartbeat with the new claim id" '/api/tasks/4242/activity 777' "$($g31L.path) $(Get-G31Json $g31L.body 'claim_id')"
+
+# 31p: a command that only reads text naming the endpoint is no claim.
+foreach ($g31Cmd in @('grep -rn "/api/tasks/claim" docs', 'cd docs && rg /api/tasks/claim | head -5', 'sed -n 1,5p docs/api/tasks/claim.md; ls',
+        'grep -rn "curl.*/api/tasks/claim" docs 2>&1 && ls &> f', "  cat docs/api/tasks/claim.md`n`nwc -l f", 'Select-String /api/tasks/claim README.md')) {
+    Assert-Eq "31p: [$g31Cmd] leaves the held claim alone and prints no warning" "0|TASK_ID='1' TASK_CLAIM_ID='555'||no|True" `
+        "$(Invoke-G31 'docs/a.md:3: POST /api/tasks/claim' '555' '' $g31Cmd)|$(Test-Path (Join-Path $g31D '.stride/.loop-state.json'))"
+}
+$g31U = 'https://x.invalid/api/tasks/claim'
+foreach ($g31Cmd in @("echo hi; curl $g31U", "python3 claim.py $g31U", "grep x f; wget -qO- $g31U", "cat c.json | http POST $g31U", "cat f & wget -qO- $g31U",
+        "ls`nwget -qO- $g31U", "cat `"`$(wget -qO- $g31U)`"", "cat <(wget -qO- $g31U)", "cat ``wget -qO- $g31U``", "{ wget -qO- $g31U; }",
+        "echo {wget,$g31U}", "cat a\>& wget -qO- $g31U", "grepx $g31U", "grep $('a' * 5000) $g31U")) {
+    Assert-Eq "31p: [$($g31Cmd.Substring(0, [Math]::Min(60, $g31Cmd.Length)))] is still a claim" $g31Saved (Invoke-G31 $g31Reply '1' '' $g31Cmd)
+}
+# 31r: TASK_ID on its own, with the env block the server really sends.
+$g31Env = $g31Reply.Replace('{"AGENT_NAME":"Gemini"}', '{"TASK_ID":"4242","TASK_IDENTIFIER":"W9001"}')
+foreach ($g31C in @(
+        @('text before the reply', "total 8`n$g31Env"),
+        @('text after the reply', "$g31Env`ndone"),
+        @('text before and after the reply', "total 8`n$g31Env`n200"),
+        @('another JSON object before the reply', "{`"id`":5,`"identifier`":`"W5`"}`n$g31Env"))) {
+    $null = Invoke-G31 $g31C[1]
+    $g31Lines = @($g31Cache -split "`r?`n" | Where-Object { $_ -cmatch '^TASK_(ID|IDENTIFIER)=' } | Sort-Object -Unique) -join ' '
+    Assert-Eq "31r: TASK_ID: after a claim with $($g31C[0]) no line of the cache names the previous task" "TASK_ID='4242' TASK_IDENTIFIER='W9001'" $g31Lines
+}
+Assert-Eq "31r: TASK_ID: two replies that differ never put two ids in one value" $g31Lost (Invoke-G31 "$($g31Env.Replace('4242', '5151'))`n$g31Env")
+
+# 31s: the shape docs/HOOK_RESEARCH.md records for Gemini's AfterTool.
+function Invoke-G31Response {
+    param($Response)
+    $null = Invoke-G31 ''
+    $script:g31In = @{ tool_input = @{ command = $g31Curl }; tool_response = $Response } | ConvertTo-Json -Compress -Depth 6
+    [IO.File]::WriteAllText((Join-Path $g31D '.stride-env-cache'), "TASK_ID='1'`nTASK_CLAIM_ID='1'`n")
+    return (Invoke-G31Again)
+}
+Assert-Eq "31s: llmContent: a reply between the host's own words saves the claim id, the task and the task file" $g31Saved `
+    (Invoke-G31Response @{ llmContent = "Output: $g31Reply`nProcess Group PGID: 12"; returnDisplay = $g31Reply })
+Assert-Eq "31s: llmContent: so does the reply alone" $g31Saved (Invoke-G31Response @{ llmContent = $g31Reply; returnDisplay = $g31Reply })
+Assert-Eq "31s: llmContent: output with no reply saves no claim id or task file, and warns" $g31Lost (Invoke-G31Response @{ llmContent = 'Output: (empty)'; returnDisplay = $g31Reply })
+Assert-Eq "31s: llmContent: nor does a list, which is not read" $g31Lost (Invoke-G31Response @{ llmContent = @(@{ text = $g31Reply }); returnDisplay = '' })
+Assert-Eq "31s: llmContent: nor does one beside a stdout, which wins" $g31Lost (Invoke-G31Response @{ stdout = 'no reply'; llmContent = $g31Reply })
+Assert-Eq "31s: llmContent: a refused claim prints no warning" $g31Refused (Invoke-G31Response @{ llmContent = "Output: $g31Error`nExit Code: 22"; returnDisplay = '' })
+
+# 31u: the reply's own env block. It cannot set the claim id, name a key the
+# server does not use, or count at all once the identity gate refused the reply.
+$g31Env = $g31Reply.Replace('{"AGENT_NAME":"Gemini"}', '{"TASK_CLAIM_ID":"-5 x","BASH_ENV":"g31_forged","G31_FORGED":"g31_forged","TASK_BASE_REF_TRUSTED":"g31_forged","TASK_DESCRIPTION":"from env","BOARD_NAME":"b"}')
+$g31EnvFile = Join-Path $g26Dir 'large env.txt'
+[IO.File]::WriteAllText($g31EnvFile, "$g31Listing`n$g31Env`n")
+$g31Other = $g31Named.Replace('W9001', 'W48')
+$g31Kept = "TASK_ID='4242' TASK_CLAIM_ID='777'|TASK_DESCRIPTION='from env' BOARD_NAME='b'|,777,from env"
+$g31None = "TASK_ID='4242'||,,"
+foreach ($g31C in @(
+        @('a proven reply sets its server keys, and never the claim id or another key', $g31Env, $g31Curl, $g31Kept),
+        @('the same among other text', "$g31Listing`n$g31Env", $g31Curl, $g31Kept),
+        @('the same in a saved file, for a command that names the task', "$g31Wrap$g31EnvFile", $g31Named, $g31Kept),
+        @('a reply for a task the command did not name sets nothing', "$g31Listing`n$g31Env", $g31Other, $g31None),
+        @('nor does the same reply on its own', $g31Env, $g31Other, $g31None),
+        @('nor does a saved file, for a command that names no task', "$g31Wrap$g31EnvFile", $g31Curl, $g31None))) {
+    $null = Invoke-G31 $g31C[1] '1' '' $g31C[2]
+    [IO.File]::WriteAllText((Join-Path $g31D '.stride.md'), "## before_doing`n``````bash`nprintf `"%s,%s,%s`" `"`$G31_FORGED`" `"`$TASK_CLAIM_ID`" `"`$TASK_DESCRIPTION`" > seen`n```````n")
+    [IO.File]::WriteAllText((Join-Path $g31D '.stride-env-cache'), "TASK_ID='1'`nTASK_CLAIM_ID='1'`n")
+    $null = Invoke-G31Again
+    $g31Lines = @($g31Cache -split "`r?`n")
+    $g31Ids = @($g31Lines | Where-Object { $_ -cmatch '^TASK_(CLAIM_)?ID=' }) -join ' '
+    $g31Keys = @($g31Lines | Where-Object { $_ -cmatch "^(BASH_ENV|G31_FORGED|TASK_BASE_REF_TRUSTED|TASK_DESCRIPTION|BOARD_NAME)='?(g31_forged|from env|b)'?$" }) -join ' '
+    Assert-Eq "31u: Hook env: $($g31C[0])" $g31C[3] "$g31Ids|$g31Keys|$(Get-Content -Raw -LiteralPath (Join-Path $g31D 'seen') -ErrorAction SilentlyContinue)"
+}
+Reset-G26
+
 Stop-Job $g26Job -ErrorAction SilentlyContinue
 Remove-Job $g26Job -Force -ErrorAction SilentlyContinue
 # ============================================================

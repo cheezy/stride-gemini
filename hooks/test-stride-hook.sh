@@ -11909,6 +11909,490 @@ else
 fi
 
 # ============================================================
+# Test Group 61: D516 -- the claim id survives other text in the output
+# (a port of stride D511)
+# ============================================================
+# Every case is one claim against a fresh project whose env cache names an
+# EARLIER claim (task 1), so a case also shows that nothing of that claim's id
+# is left. Driven against Group 55's stand-in API with its helpers.
+# test-stride-hook.ps1 Group 31 holds the same cases for the PowerShell half,
+# but for the three only bash has: no temp file for the section's result (61n),
+# the parity and docs checks (61q) and a host without jq (61t).
+echo ""
+echo "=== Test Group 61: D516 the claim reply inside mixed output ==="
+
+unset GEMINI_SESSION_ID CLAUDE_SESSION_ID
+G61_DIR="$TMPDIR_TEST/d516"
+mkdir -p "$G61_DIR"
+
+if ! command -v python3 > /dev/null 2>&1 || ! command -v curl > /dev/null 2>&1 \
+   || ! command -v jq > /dev/null 2>&1 || [ ! -f "${G55_DIR:-/nonexistent}/srv.py" ]; then
+  echo "  SKIP: Group 61: python3, curl, jq or Group 55's stand-in server missing"
+else
+  G55_SRV="$G61_DIR/srv"
+  G55_LOG="$G61_DIR/requests.log"
+  mkdir -p "$G55_SRV/api/tasks/4242"
+  python3 "$G55_DIR/srv.py" "$G55_SRV" "$G61_DIR/port" "$G55_LOG" > /dev/null 2>&1 &
+  G61_SRV_PID=$!
+  for _g61_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -s "$G61_DIR/port" ] && break
+    sleep 0.25
+  done
+  G55_API="http://127.0.0.1:$(cat "$G61_DIR/port" 2>/dev/null)"
+  G55_ACT="$G55_SRV/api/tasks/4242/activity"
+  g55_reset
+
+  G61_REPLY='{"data":{"id":4242,"identifier":"W9001","title":"say \"hi\" {\"data\":{\"id\":1}}","status":"in_progress","technical_details":{"n":1.50}},"hook":{"name":"before_doing","env":{"AGENT_NAME":"Gemini"}},"claim_id":777}'
+  G61_REPLY_OLD='{"data":{"id":4242,"identifier":"W9001","title":"hb","status":"in_progress"},"hook":{"name":"before_doing","env":{}}}'
+  G61_SAVED_FILE='{"data":{"id":5151,"identifier":"W9002","title":"old"},"hook":{"name":"before_doing"},"claim_id":888}'
+  G61_LISTING=$'total 8\n-rw-r--r-- 1 u staff 5 Dec 24 .task-W1.json\n"odd name {.txt'
+  G61_WARNING="Stride: the hook could not save a claim id from this claim command. If the claim succeeded, it gets no heartbeats and no step events, so it can expire during the work, and its .stride/.task-<IDENTIFIER>.json may be missing. To repair it, append two lines to .stride-env-cache, TASK_ID='<data.id>' and TASK_CLAIM_ID='<claim_id>', with both values from this claim's own reply, only if each is a whole number (digits only). Next time, let the claim command print nothing but the reply."
+  G61_WARN_JSON='{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"'"$G61_WARNING"'"},"systemMessage":"'"$G61_WARNING"'"}'
+  G61_CURL="curl -sS -X POST $G55_API/api/tasks/claim -d @c.json | tee r.json"
+
+  # g61_claim <name> <stdout> [cached claim id] [saved response] [command] [hook]
+  # Leaves the exit code, both streams, the cached ids and the task files of
+  # that claim in G61_*.
+  g61_claim() {
+    G61_D=$(g55_proj "61-$1")
+    printf "TASK_ID='1'\nTASK_IDENTIFIER='W1'\nTASK_CLAIM_ID='%s'\n" "${3:-1}" > "$G61_D/.stride-env-cache"
+    printf '{}\n' > "$G61_D/.stride/.loop-state.json"
+    : > "$G61_D/.stride/.step-sent.4242.777.claim"
+    [ -z "${4:-}" ] || printf '%s' "$4" > "$G61_D/.stride/.last-api-response.json"
+    printf '%s' "$2" | jq -Rsc --arg c "${5:-$G61_CURL}" \
+      '{session_id:"s61",tool_input:{command:$c},tool_response:{stdout:.}}' > "$G61_DIR/in.json"
+    g61_go "${6:-}"
+  }
+  g61_go() { # [hook]: runs in.json against $G61_D
+    local _run=(bash "$HOOK_SCRIPT")
+    case "${1:-}" in *.ps1) _run=(pwsh -NoProfile -File "$1") ;; esac
+    G61_OUT=$(GEMINI_PROJECT_DIR="$G61_D" "${_run[@]}" post < "$G61_DIR/in.json" 2> "$G61_DIR/err")
+    G61_RC=$?
+    G61_ERR=$(cat "$G61_DIR/err")
+    G61_IDS=$(grep -E '^TASK_(CLAIM_)?ID=' "$G61_D/.stride-env-cache" 2>/dev/null | tr '\n' ' ')
+    G61_TASKS=$(cd "$G61_D/.stride" && ls -d .task-* 2>/dev/null | tr '\n' ' ')
+  }
+  # yes when stdout is exactly the one warning document, no when it is empty,
+  # and in both cases stderr is empty too.
+  g61_warned() {
+    case "$G61_OUT|$G61_ERR" in
+      "$G61_WARN_JSON|") echo yes ;;
+      "|") echo no ;;
+      *) echo "other: $G61_OUT|$G61_ERR" ;;
+    esac
+  }
+  g61_state() { printf '%s|%s|%s|%s' "$G61_RC" "$G61_IDS" "$G61_TASKS" "$(g61_warned)"; }
+  G61_SAVED="0|TASK_ID='4242' TASK_CLAIM_ID='777' |.task-W9001.json |no"
+  G61_OLD="0|TASK_ID='4242' |.task-W9001.json |no"
+  G61_LOST="0|TASK_ID='1' ||yes"
+  G61_REFUSED="0|TASK_ID='1' ||no"
+  g61_saved() { assert_eq "$1 saves the claim id, the task and the task file" "$G61_SAVED" "$(g61_state)"; }
+  g61_lost() { assert_eq "$1 saves no claim id or task file, and warns" "${2:-$G61_LOST}" "$(g61_state)"; }
+
+  # --- 61a: a reply on its own behaves as before ---
+  g61_claim a1 "$G61_REPLY"
+  g61_saved "61a: Clean reply: a claim command that prints only the reply"
+  G61_CLEAN_TASK=$(cat "$G61_D/.stride/.task-W9001.json")
+  G61_CLEAN_CACHE=$(cat "$G61_D/.stride-env-cache")
+  assert_eq "61a: Clean reply: the task file holds the task alone, its numbers and strings as sent" "say \"hi\" {\"data\":{\"id\":1}}|1.50" \
+    "$(jq -r .title "$G61_D/.stride/.task-W9001.json")|$(grep -o '"n":[0-9.]*' "$G61_D/.stride/.task-W9001.json" | cut -d: -f2)"
+  g61_claim a2 "$(printf '%s' "$G61_REPLY" | jq .)"
+  g61_saved "61a: Clean reply: the same reply indented"
+  g61_claim a3 "$G61_REPLY"
+  printf '%s' "$G61_REPLY" | jq -c --arg c "$G61_CURL" '{tool_input:{command:$c},tool_response:.}' > "$G61_DIR/in.json"
+  printf "TASK_ID='1'\nTASK_CLAIM_ID='1'\n" > "$G61_D/.stride-env-cache"; g61_go
+  g61_saved "61a: Clean reply: a tool response that is the reply object itself"
+
+  # --- 61b: text before the reply ---
+  g61_claim b1 "$G61_LISTING"$'\n'"$G61_REPLY"
+  g61_saved "61b: Text before: a directory listing before the reply"
+  assert_eq "61b: Text before: with the same env cache and task file as the reply on its own" "$G61_CLEAN_CACHE|$G61_CLEAN_TASK" \
+    "$(cat "$G61_D/.stride-env-cache")|$(cat "$G61_D/.stride/.task-W9001.json")"
+  g61_claim b2 $'claiming {"W9001"} with "quotes" and } braces {\n'"$G61_REPLY"
+  g61_saved "61b: Text before: an echoed line with braces and quotes before the reply"
+  g61_claim b3 $'Exit code: 0\nOutput:\n'"$G61_REPLY"
+  g61_saved "61b: Text before: an exit code before the reply"
+  g61_claim b4 "say \"x\" [claim] $G61_REPLY"
+  g61_saved "61b: Text before: a tag on the reply's own line"
+  g61_claim b5 $'{\n  "a": 1,\n  "b": {\n'"$G61_REPLY"
+  g61_saved "61b: Text before: an unfinished JSON file before the reply"
+
+  # --- 61c: text after the reply, and on both sides ---
+  g61_claim c1 "$G61_REPLY"$'\ndone "ok" {\n'
+  g61_saved "61c: Text after: an echoed line after the reply"
+  g61_claim c2 "${G61_REPLY}200"
+  g61_saved "61c: Text after: a status code printed by curl -w on the reply's last line"
+  g61_claim c3 "$G61_REPLY"$'\n200'
+  g61_saved "61c: Text after: a status code on a line of its own"
+  g61_claim c4 "$G61_REPLY"$'\n<exited with exit code 0>'
+  g61_saved "61c: Text after: a shell tool's own exit line"
+  g61_claim c5 "$(printf 'x\n%s\nend' "$(printf '%s' "$G61_REPLY" | jq .)")"
+  g61_saved "61c: Text on both sides: an indented reply between two lines"
+
+  # --- 61d: other JSON beside the reply ---
+  g61_claim d1 '{"ok":true}'$'\n[1,2]\n'"$G61_REPLY"
+  g61_saved "61d: Other JSON: a different JSON object before the reply is not taken for it, and the reply"
+  g61_claim d2 $'{"data":{"id":5,"identifier":"W5","title":"a task"}}\n'"$G61_REPLY"
+  g61_saved "61d: Other JSON: another endpoint's response before the reply is not taken for it, and the reply"
+  g61_claim d3 $'{"id":5,"identifier":"W5"}\n{}\n'"$G61_REPLY"
+  g61_saved "61d: Other JSON: a bare task and an empty object before the reply"
+  g61_claim d4 "$G61_REPLY"$'\n{}\n{"id":5,"identifier":"W5"}'
+  g61_saved "61d: Other JSON: a bare task and an empty object after the reply"
+  g61_claim d5 $'{"data":{"n":1},"claim_id":5}\n'"$G61_REPLY"
+  g61_saved "61d: Other JSON: an object with a claim_id but no task id before the reply"
+  g61_claim d6 '{"ok":true}'
+  g61_lost "61d: Other JSON: an unrelated object alone"
+
+  # --- 61e: the same reply twice ---
+  g61_claim e1 "$G61_REPLY"$'\n'"$G61_REPLY"
+  g61_saved "61e: Same reply twice: a reply printed twice counts as one and"
+  g61_claim e2 "$G61_REPLY$G61_REPLY"
+  g61_saved "61e: Same reply twice: with no line break between them"
+  g61_claim e3 "$(printf '%s' "$G61_REPLY" | jq .)"$'\n'"$G61_REPLY"
+  g61_saved "61e: Same reply twice: once indented and once not"
+
+  # --- 61f: two replies that differ ---
+  g61_claim f1 "${G61_REPLY/4242/5151}"$'\n'"$G61_REPLY"
+  g61_lost "61f: Two replies: two replies for different tasks"
+  g61_claim f2 "$G61_REPLY"$'\n'"${G61_REPLY/777/778}"
+  g61_lost "61f: Two replies: two replies with different claim ids for one task"
+  g61_claim f3 "$G61_REPLY"$'\n'"$G61_REPLY_OLD"
+  g61_lost "61f: Two replies: one with a claim id and one without"
+
+  # --- 61g: a cut-off reply. The planted object is task text shaped like a
+  # reply, inside a reply that was cut off around it. ---
+  _g61_nested='{"data":{"id":9,"identifier":"W9"},"claim_id":5,"hook":{"name":"before_doing"}}'
+  _g61_holder=$(printf '%s' "$G61_REPLY" | jq -c --argjson n "$_g61_nested" '.data.technical_details.l = [{b: "c"}, $n]')
+  _g61_plant='{"data":{"id":4242,"identifier":"W9001","technical_details":{"data":{"id":9,"identifier":"W9"},"claim_id":5,"hook":{"name":"before_doing"}},"title":"cut he'
+  g61_claim g1 "${G61_REPLY%\"hook\"*}"
+  g61_lost "61g: Cut-off reply: a reply that lost its end"
+  g61_claim g2 "$_g61_plant"
+  g61_lost "61g: Cut-off reply: a reply that lost its end around text shaped like a claim reply"
+  g61_claim g3 "$_g61_plant"$'\nDone "x"\n'
+  g61_lost "61g: Cut-off reply: the same with text after the cut"
+  g61_claim g4 "${_g61_plant#*4242,}"
+  g61_lost "61g: Cut-off reply: a reply that lost its start, even when a task's own text holds JSON shaped like a claim reply,"
+  g61_claim g5 "${_g61_holder#*\"b\":}"
+  g61_lost "61g: Cut-off reply: a reply that lost its start before such text in a list"
+  g61_claim g6 "{\"data\":{\"id\":9,${_g61_holder#*\"data\":\{\"id\":9,}"
+  g61_lost "61g: Cut-off reply: a reply that starts exactly at such text"
+  g61_claim g7 "$(printf '%s' "${_g61_holder%?}" | sed 's/},{"data"/},#{"data"/' | tr '#' '\n')"
+  g61_lost "61g: Cut-off reply: a reply wrapped so that such text starts a line"
+  g61_claim g8 "[$G61_REPLY]"
+  g61_lost "61g: Cut-off reply: a reply inside a list"
+  g61_claim g9 "\"b\"},$_g61_nested"
+  g61_lost "61g: Cut-off reply: a reply that lost both ends, the end right after such text,"
+  g61_claim g10 "$_g61_plant ... 120 characters omitted ... $_g61_nested"
+  g61_lost "61g: Cut-off reply: a reply with its middle left out before such text"
+  g61_claim g11 "notes $_g61_holder"
+  g61_saved "61g: a whole reply whose task text holds JSON shaped like another reply"
+  g61_claim g12 "$(printf '{"a":{\n%.0s' $(seq 1 3000))"$'\n'"$G61_REPLY"
+  g61_lost "61g: thousands of unfinished objects, given up on rather than read to the end each time,"
+
+  # A broken object after a whole reply may be this call's own reply, cut off,
+  # and the whole one an earlier claim's that the command printed first.
+  g61_claim g13 "$G61_SAVED_FILE"$'\n'"${G61_REPLY%\"hook\"*}"
+  g61_lost "61g: Cut-off reply: an earlier claim's whole reply before this one's cut-off reply"
+  g61_claim g14 "$G61_SAVED_FILE"$'\n'"$_g61_plant"$'\nDone "x"\n'
+  g61_lost "61g: Cut-off reply: the same with a planted reply and text after the cut"
+  g61_claim g15 "$G61_SAVED_FILE${G61_REPLY%\"hook\"*}"
+  g61_lost "61g: Cut-off reply: the same with no line break between them"
+  g61_claim g16 "$G61_REPLY_OLD"$'\n'"${G61_REPLY_OLD%\"hook\"*}"
+  g61_lost "61g: Cut-off reply: an older server's whole reply before a cut-off one"
+  g61_claim g17 "$(printf '%s' "$G61_SAVED_FILE" | jq .)"$'\n'"${G61_REPLY%\"hook\"*}"$'\n{}'
+  g61_lost "61g: Cut-off reply: an indented earlier reply, then a cut-off one and an empty object"
+
+  # --- 61h: an older server's reply carries no claim_id ---
+  g61_claim h1 "$G61_REPLY_OLD"
+  assert_eq "61h: Older server: a reply with no claim_id saves none and prints no warning" "$G61_OLD" "$(g61_state)"
+  g61_claim h2 "$G61_LISTING"$'\n'"$G61_REPLY_OLD"$'\n200'
+  assert_eq "61h: Older server: the same reply among other text saves none and prints no warning" "$G61_OLD" "$(g61_state)"
+  g61_claim h3 "$G61_REPLY_OLD"$'\n'"$G61_REPLY_OLD"
+  assert_eq "61h: Older server: nor does the same reply printed twice" "$G61_OLD" "$(g61_state)"
+
+  # --- 61i: a refused claim ---
+  g61_claim i1 '{"error":"no_tasks"}'
+  assert_eq "61i: Refused claim: an error body saves nothing and prints no warning" "$G61_REFUSED" "$(g61_state)"
+  g61_claim i2 "$G61_LISTING"$'\n{"error":"no_tasks"}409'
+  assert_eq "61i: Refused claim: an error body as the last output saves none and prints no warning" "$G61_REFUSED" "$(g61_state)"
+  g61_claim i3 '{"errors":{"identifier":["is invalid"]}}'
+  assert_eq "61i: Refused claim: nor does a body with an errors member" "$G61_REFUSED" "$(g61_state)"
+  g61_claim i4 "$G61_REPLY"$'\n{"error":"no_tasks"}'
+  g61_lost "61i: Refused claim: an earlier reply printed before this claim's error"
+  g61_claim i5 $'{"error":"no_tasks"}\n{"id":4242,"claim_id":777}'
+  g61_lost "61i: Refused claim: an error followed by a retry that cannot be read"
+  g61_claim i6 "$_g61_plant"$'\n{"error":"no_tasks"}'
+  g61_lost "61i: Refused claim: an error after a cut-off reply"
+  for _g61_none in null '""' '[]' '{}' false; do
+    g61_claim i7 "${G61_REPLY%\}},\"error\":$_g61_none}"
+    g61_saved "61i: Refused claim: a reply whose error member is $_g61_none is still a successful claim and"
+    g61_claim i8 $'x\n'"${G61_REPLY%\}},\"error\":$_g61_none}"$'\n{"ok":true,"error":'"$_g61_none}"
+    g61_saved "61i: Refused claim: the same among other text"
+    g61_claim i9 "{\"errors\":$_g61_none}"
+    g61_lost "61i: Refused claim: an errors member of $_g61_none alone reports no refusal, so it"
+  done
+
+  # --- 61j: an earlier call's response never supplies the id, nor anything else
+  # here: this port reads no saved response. ---
+  g61_claim j1 "" "" "$G61_SAVED_FILE"
+  g61_lost "61j: Stale reply: a response saved by an earlier call is never used for the claim id, so an empty output"
+  g61_claim j2 "${G61_REPLY%\"hook\"*}" "" "$G61_REPLY"
+  g61_lost "61j: Stale reply: a cut-off reply beside a saved whole copy"
+  g61_claim j3 "$G61_LISTING"$'\n'"$G61_REPLY" "" "$G61_SAVED_FILE"
+  g61_saved "61j: Stale reply: this call's own reply beside an earlier saved one"
+  g61_claim j4 "$G61_REPLY" 777
+  g61_lost "61j: Stale reply: a reply that repeats the claim id already stored"
+  g61_claim j5 "$G61_LISTING"$'\n'"$G61_REPLY" 777
+  g61_lost "61j: Stale reply: the same among other text"
+  g61_claim j6 "$G61_REPLY" 7770
+  g61_saved "61j: Stale reply: a claim id that only starts like the stored one is new and"
+
+  # --- 61k: no reply at all ---
+  g61_claim k1 ""
+  g61_lost "61k: No reply: empty output"
+  g61_claim k2 "could not resolve host"
+  g61_lost "61k: No reply: output with no JSON"
+  for _g61_none in 4242 true null '"text"' '{}' '[]' '{"data":[{"id":5}]}'; do
+    g61_claim k3 "$_g61_none"
+    g61_lost "61k: No reply: output that is only $_g61_none"
+    printf '## before_doing\n```bash\ntouch ran\n```\n' > "$G61_D/.stride.md"
+    g61_go
+    assert_eq "61k: No reply: and it neither stops the hook nor skips before_doing" "0|yes|no" \
+      "$G61_RC|$(g55_has "$G61_D/ran")|$(g55_has "$G61_D/.stride/.loop-state.json")"
+  done
+  g61_claim k4 "$(printf '%s' "$G61_REPLY" | jq -c .data)"
+  assert_eq "61k: No reply: the task without its envelope saves the task but no claim id, and warns" \
+    "0|TASK_ID='4242' |.task-W9001.json |yes" "$(g61_state)"
+  for _g61_none in '{}' '{"tool_response":{}}'; do
+    g61_claim k5 ""
+    jq -nc --arg c "$G61_CURL" --argjson r "$_g61_none" '{tool_input:{command:$c}} + $r' > "$G61_DIR/in.json"
+    printf "TASK_ID='1'\nTASK_CLAIM_ID='1'\n" > "$G61_D/.stride-env-cache"; g61_go
+    g61_lost "61k: No reply: an event with no output member [$_g61_none]"
+  done
+
+  # --- 61l: output the host moved to a file ---
+  printf '%s\n%s\n' "$G61_LISTING" "$G61_REPLY" > "$G61_DIR/large mixed.txt"
+  printf '%s' "$G61_REPLY" > "$G61_DIR/large.txt"
+  G61_NAMED="curl -sS -X POST $G55_API/api/tasks/claim -d '{\"identifier\":\"W9001\"}'"
+  G61_WRAP=$'<persisted-output>\nOutput too large (46.2KB). Full output saved to: '
+  g61_claim l1 "$G61_WRAP$G61_DIR/large mixed.txt"$'\n\nPreview (first 2KB):\ntotal 8' "" "$G61_SAVED_FILE" "$G61_NAMED"
+  g61_saved "61l: Saved output: a listing and the reply in the file, and a command that names the task,"
+  g61_claim l2 "$G61_WRAP$G61_DIR/large.txt"$'\n' "" "$G61_SAVED_FILE" "$G61_NAMED"
+  g61_saved "61l: Saved output: the reply alone in the file"
+  g61_claim l3 "Output too large to read at once (46 KB). Saved to: $G61_DIR/large mixed.txt"$'\nPreview:' "" "" "$G61_NAMED"
+  g61_saved "61l: Saved output: a notice in other words"
+  for _g61_f in "large mixed.txt" large.txt; do
+    g61_claim l4 "$G61_WRAP$G61_DIR/$_g61_f"
+    g61_lost "61l: Saved output: [$_g61_f] and a command that names no identifier" "0|TASK_ID='4242' ||yes"
+    g61_claim l5 "$G61_WRAP$G61_DIR/$_g61_f" "" "" "${G61_NAMED/W9001/W48}"
+    g61_lost "61l: Saved output: [$_g61_f] and a command that names another task" "0|TASK_ID='4242' ||yes"
+  done
+  g61_claim l6 "notes"$'\n'"Full output saved to: $G61_DIR/large.txt" "" "" "$G61_NAMED"
+  g61_lost "61l: Saved output: a notice the command printed itself, below other text,"
+  g61_claim l7 "Full output saved to: $G61_DIR/missing.txt" "" "" "$G61_NAMED"
+  g61_lost "61l: Saved output: a notice that names no file"
+
+  # --- 61m: the checks of the reply are unchanged ---
+  for _g61_bad in 0 -3 1.5 '"777"' '"777; rm -rf"' true '[777]' 1234567890123456789 1234567890123456789012; do
+    g61_claim m1 "${G61_REPLY/777/$_g61_bad}"
+    assert_eq "61m: a claim_id of $_g61_bad is not kept: the task is, and it warns" "no|.task-W9001.json |yes" \
+      "$(grep -qE "^TASK_CLAIM_ID='[0-9]{1,18}'\$" "$G61_D/.stride-env-cache" && echo kept || echo no)|$G61_TASKS|$(g61_warned)"
+  done
+  g61_claim m2 "$G61_LISTING"$'\n'"$G61_REPLY" "" "" "${G61_NAMED/W9001/W48}"
+  g61_lost "61m: a reply for a task the command did not name" "0|TASK_ID='4242' ||yes"
+  g61_claim m3 "$G61_REPLY_OLD" "" "" "${G61_NAMED/W9001/W48}"
+  assert_eq "61m: an older server's reply for such a task keeps the line that no task file was written" \
+    "TASK_ID='4242' |||stride-hook: the claim response is not proven to be the task this claim asked for; not writing the task file" "$G61_IDS|$G61_TASKS|$G61_OUT|$G61_ERR"
+
+  # --- 61n: the warning is one fixed line, beside the section's own result ---
+  g61_claim n1 "secret_reply_text $G55_TOKEN $G55_API" "" "" "curl -H 'Authorization: Bearer $G55_TOKEN' $G55_API/api/tasks/claim"
+  assert_eq "61n: Warning text: the warning holds no reply text, token or URL" "yes|0" \
+    "$(g61_warned)|$(printf '%s\n%s\n' "$G61_OUT" "$G61_ERR" | grep -cE "secret_reply_text|$G55_TOKEN|http|127\\.0\\.0\\.1")"
+  assert_eq "61n: Warning text: it is one line of valid JSON with no decision" "1|hookSpecificOutput,systemMessage" \
+    "$(printf '%s\n' "$G61_OUT" | wc -l | tr -d ' ')|$(printf '%s' "$G61_OUT" | jq -r 'keys | join(",")')"
+  for _g61_sec in 'true:0:success:' "false:2:failed:stride-hook: $G61_WARNING"; do
+    printf '## before_doing\n```bash\n%s\n```\n' "${_g61_sec%%:*}" > "$G61_D/.stride.md"
+    g61_go
+    _g61_rest=${_g61_sec#*:}
+    assert_eq "61n: a section of '${_g61_sec%%:*}' keeps its result and exit code beside the warning" \
+      "${_g61_rest%%:*}|1|before_doing|$(printf '%s' "$_g61_rest" | cut -d: -f2)|$G61_WARNING|$G61_WARNING|${_g61_rest#*:*:}" \
+      "$G61_RC|$(printf '%s' "$G61_OUT" | jq -rs '"\(length)|\(.[0].hook)|\(.[0].status)|\(.[0].systemMessage)|\(.[0].hookSpecificOutput.additionalContext)"')|$(printf '%s\n' "$G61_ERR" | grep 'could not save a claim id')"
+  done
+  printf '## before_doing\n```bash\ntouch ran\n```\n' > "$G61_D/.stride.md"
+  mkdir -p "$G61_DIR/bin"; printf '#!/bin/sh\nexit 1\n' > "$G61_DIR/bin/mktemp"; chmod +x "$G61_DIR/bin/mktemp"
+  G61_ERR=$(PATH="$G61_DIR/bin:$PATH" GEMINI_PROJECT_DIR="$G61_D" bash "$HOOK_SCRIPT" post < "$G61_DIR/in.json" 2>&1 > /dev/null)
+  assert_eq "61n: with no temp file to hold the section's result, the warning goes to stderr" "1" \
+    "$(printf '%s\n' "$G61_ERR" | grep -cF "stride-hook: $G61_WARNING")"
+  # The repair it names gives the claim its heartbeats back: the lines are taken
+  # from the printed warning. A cut-off reply leaves the previous task's
+  # TASK_ID, so it names both.
+  g61_claim n2 "${G61_REPLY%\"hook\"*}"
+  printf '%s' "$G61_OUT" | jq -r .systemMessage | grep -oE "[A-Z_]+='<[a-z_.]+>'" \
+    | sed 's/<data\.id>/4242/; s/<claim_id>/777/' >> "$G61_D/.stride-env-cache"
+  rm -f "$G61_D/.stride/.heartbeat-last"; g55_reset
+  g55_run "$G61_D"
+  assert_eq "61n: Warning text: the repair it names brings the heartbeats back" "/api/tasks/4242/activity 777" \
+    "$(g55_wait 1 > /dev/null; g55_last '.path + " " + (.body | fromjson | .claim_id | tostring)')"
+
+  # --- 61o (integration): the id reaches the step event and the heartbeat ---
+  g61_claim o1 "$G61_LISTING"$'\n'"$G61_REPLY"$'\n200'
+  rm -f "$G61_D/.stride/.step-sent.4242.777.claim"; printf "TASK_ID='1'\nTASK_CLAIM_ID='1'\n" > "$G61_D/.stride-env-cache"
+  g55_reset; g61_go
+  assert_eq "61o: a claim whose output has text before and after the reply sends its claim step event" "claim 777" \
+    "$(g55_wait 1 > /dev/null; g55_last '.body | fromjson | .events[0].step + " " + (.claim_id | tostring)')"
+  sleep 0.3; g55_reset; g55_stamp "$G61_D" -61
+  g55_run "$G61_D"
+  assert_eq "61o: and, run through the whole hook, is followed by a heartbeat with the new claim id" "/api/tasks/4242/activity 777" \
+    "$(g55_wait 1 > /dev/null; g55_last '.path + " " + (.body | fromjson | .claim_id | tostring)')"
+
+  # --- 61p: a command that only reads text naming the endpoint is no claim ---
+  # The held claim's id and the completion record both stay.
+  for _g61_cmd in 'grep -rn "/api/tasks/claim" docs' 'cd docs && rg /api/tasks/claim | head -5' \
+      'sed -n 1,5p docs/api/tasks/claim.md; ls' 'grep -rn "curl.*/api/tasks/claim" docs 2>&1 && ls &> f' \
+      $'  cat docs/api/tasks/claim.md\n\nwc -l f' 'Select-String /api/tasks/claim README.md'; do
+    g61_claim p1 "docs/a.md:3: POST /api/tasks/claim" 555 "" "$_g61_cmd"
+    assert_eq "61p: [$_g61_cmd] leaves the held claim alone and prints no warning" \
+      "0|TASK_ID='1' TASK_CLAIM_ID='555' ||no|yes" "$(g61_state)|$(g55_has "$G61_D/.stride/.loop-state.json")"
+  done
+  _g61_u=https://x.invalid/api/tasks/claim
+  for _g61_cmd in "echo hi; curl $_g61_u" "python3 claim.py $_g61_u" "grep x f; wget -qO- $_g61_u" "cat c.json | http POST $_g61_u" \
+      "cat f & wget -qO- $_g61_u" $'ls\n'"wget -qO- $_g61_u" "cat \"\$(wget -qO- $_g61_u)\"" "cat <(wget -qO- $_g61_u)" "cat \`wget -qO- $_g61_u\`" \
+      "{ wget -qO- $_g61_u; }" "echo {wget,$_g61_u}" "cat a\\>& wget -qO- $_g61_u" "grepx $_g61_u" "grep $(printf 'a%.0s' $(seq 1 5000)) $_g61_u"; do
+    g61_claim p2 "$G61_REPLY" "" "" "$_g61_cmd"
+    g61_saved "61p: [${_g61_cmd:0:60}] is still a claim and"
+  done
+
+  # --- 61r: TASK_ID on its own, with the env block the server really sends. A
+  # TASK_ID left from the previous task sends the next diff to the wrong task. ---
+  _g61_env=$(printf '%s' "$G61_REPLY" | jq -c '.hook.env = {TASK_ID: "4242", TASK_IDENTIFIER: "W9001"}')
+  while IFS='~' read -r _g61_name _g61_text; do
+    g61_claim r1 "$(printf "$_g61_text" "$_g61_env")"
+    assert_eq "61r: TASK_ID: after a claim with $_g61_name no line of the cache names the previous task" "4242 W9001|0" \
+      "$( (. "$G61_D/.stride-env-cache"; printf '%s %s' "$TASK_ID" "$TASK_IDENTIFIER") )|$(grep -cE "^TASK_ID='1'|^TASK_IDENTIFIER='W1'" "$G61_D/.stride-env-cache")"
+  done <<'G61CASES'
+text before the reply~total 8\n%s
+text after the reply~%s\ndone
+text before and after the reply~total 8\n%s\n200
+another JSON object before the reply~{"id":5,"identifier":"W5"}\n%s
+G61CASES
+  g61_claim r2 "${_g61_env/4242/5151}"$'\n'"$_g61_env"
+  assert_eq "61r: TASK_ID: two replies that differ never put two ids in one value" "TASK_ID='1' |yes" "$G61_IDS|$(g61_warned)"
+
+  # --- 61s: the shape docs/HOOK_RESEARCH.md records for Gemini's AfterTool ---
+  g61_llm() { # <jq value for tool_response, with $t the reply>
+    g61_claim s1 ""
+    jq -nc --arg c "$G61_CURL" --arg t "$G61_REPLY" "{tool_input:{command:\$c},tool_response:$1}" > "$G61_DIR/in.json"
+    printf "TASK_ID='1'\nTASK_CLAIM_ID='1'\n" > "$G61_D/.stride-env-cache"; g61_go
+  }
+  g61_llm '{llmContent:("Output: " + $t + "\nProcess Group PGID: 12"),returnDisplay:$t}'
+  g61_saved "61s: llmContent: a reply between the host's own words"
+  g61_llm '{llmContent:$t,returnDisplay:$t}'
+  g61_saved "61s: llmContent: the reply alone"
+  g61_llm '{llmContent:"Output: (empty)",returnDisplay:$t}'
+  g61_lost "61s: llmContent: output with no reply"
+  g61_llm '{llmContent:[{text:$t}],returnDisplay:""}'
+  g61_lost "61s: llmContent: a list, which is not read,"
+  g61_llm '{stdout:"no reply",llmContent:$t}'
+  g61_lost "61s: llmContent: beside a stdout, which wins,"
+  g61_llm '{llmContent:"Output: {\"error\":\"no_tasks\"}\nExit Code: 22",returnDisplay:""}'
+  assert_eq "61s: llmContent: a refused claim prints no warning" "$G61_REFUSED" "$(g61_state)"
+
+  # --- 61u: the reply's own env block. It cannot set the claim id, name a key
+  # the server does not use, or count at all once the identity gate refused the
+  # reply. ---
+  _g61_env=$(printf '%s' "$G61_REPLY" | jq -c '.hook.env = {TASK_CLAIM_ID: "-5 x", BASH_ENV: "g61_forged", G61_FORGED: "g61_forged",
+    TASK_BASE_REF_TRUSTED: "g61_forged", TASK_DESCRIPTION: "from env", BOARD_NAME: "b"}')
+  g61_env() { # the env block's keys, in the cache and in the section
+    printf '%s|%s' "$(grep -oE '^(BASH_ENV|G61_FORGED|TASK_BASE_REF_TRUSTED|TASK_DESCRIPTION|BOARD_NAME)=.*(g61_forged|from env|b).$' \
+      "$G61_D/.stride-env-cache" | tr '\n' ' ')" "$(cat "$G61_D/seen" 2>/dev/null)"
+  }
+  _g61_mixed="$G61_LISTING"$'\n'"$_g61_env"
+  printf '%s\n' "$_g61_mixed" > "$G61_DIR/large env.txt"
+  _g61_file="$G61_WRAP$G61_DIR/large env.txt"
+  _g61_other="${G61_NAMED/W9001/W48}"
+  while IFS='~' read -r _g61_name _g61_text _g61_cmd _g61_ids _g61_want; do
+    g61_claim u1 ""
+    printf '## before_doing\n```bash\nprintf "%%s,%%s,%%s" "$G61_FORGED" "$TASK_CLAIM_ID" "$TASK_DESCRIPTION" > seen\n```\n' > "$G61_D/.stride.md"
+    printf "TASK_ID='1'\nTASK_CLAIM_ID='1'\n" > "$G61_D/.stride-env-cache"
+    printf '%s' "${!_g61_text}" | jq -Rsc --arg c "${!_g61_cmd}" \
+      '{tool_input:{command:$c},tool_response:{stdout:.}}' > "$G61_DIR/in.json"
+    g61_go
+    assert_eq "61u: Hook env: $_g61_name" "$_g61_ids|$_g61_want" "$G61_IDS|$(g61_env)"
+  done <<'G61CASES'
+a proven reply sets its server keys, and never the claim id or another key~_g61_env~G61_CURL~TASK_ID='4242' TASK_CLAIM_ID='777' ~TASK_DESCRIPTION='from env' BOARD_NAME='b' |,777,from env
+the same among other text~_g61_mixed~G61_CURL~TASK_ID='4242' TASK_CLAIM_ID='777' ~TASK_DESCRIPTION='from env' BOARD_NAME='b' |,777,from env
+the same in a saved file, for a command that names the task~_g61_file~G61_NAMED~TASK_ID='4242' TASK_CLAIM_ID='777' ~TASK_DESCRIPTION='from env' BOARD_NAME='b' |,777,from env
+a reply for a task the command did not name sets nothing~_g61_mixed~_g61_other~TASK_ID='4242' ~|,,
+nor does the same reply on its own~_g61_env~_g61_other~TASK_ID='4242' ~|,,
+nor does a saved file, for a command that names no task~_g61_file~G61_CURL~TASK_ID='4242' ~|,,
+G61CASES
+
+  # --- 61t [bash-only]: without jq no reply can be read. A PATH holding the
+  # tools the hook uses but jq is the only way to take jq away. ---
+  mkdir -p "$G61_DIR/nojq"
+  for _g61_b in bash sh awk basename cat chmod cp curl cut date dirname env find git grep head id ln ls mkdir mktemp mv ps python3 \
+      readlink rm sed shasum sleep sort stat tail tee touch tr uname uniq wc xargs; do
+    ln -sf "$(command -v "$_g61_b")" "$G61_DIR/nojq/$_g61_b"
+  done
+  g61_nojq() { # runs in.json as g61_go does, on that PATH
+    local _path="$PATH"
+    PATH="$G61_DIR/nojq"; hash -r; g61_go; PATH="$_path"; hash -r
+  }
+  assert_eq "61t: No jq: that PATH has no jq" "" "$(PATH="$G61_DIR/nojq" bash -c 'command -v jq')"
+  _g61_error='{"error":"no_tasks"}'
+  while IFS='~' read -r _g61_name _g61_var; do
+    g61_claim t1 ""
+    printf '%s' "${!_g61_var}" | jq -Rsc --arg c "$G61_CURL" '{tool_input:{command:$c},tool_response:{stdout:.}}' > "$G61_DIR/in.json"
+    printf "TASK_ID='1'\nTASK_CLAIM_ID='1'\n" > "$G61_D/.stride-env-cache"; g61_nojq
+    g61_lost "61t: No jq: $_g61_name"
+  done <<'G61CASES'
+a whole reply~G61_REPLY
+an older server's reply~G61_REPLY_OLD
+a refused claim~_g61_error
+G61CASES
+  for _g61_sec in 'touch ran; true:0:1:0' 'touch ran; false:2:1:1'; do
+    printf '## before_doing\n```bash\n%s\n```\n' "${_g61_sec%%:*}" > "$G61_D/.stride.md"
+    rm -f "$G61_D/ran"; g61_nojq
+    assert_eq "61t: No jq: a section of '${_g61_sec%%:*}' runs and keeps its result and exit code beside the one warning" \
+      "yes|${_g61_sec#*:}|$G61_WARNING" \
+      "$([ -f "$G61_D/ran" ] && echo yes)|$G61_RC:$(printf '%s' "$G61_OUT" | jq -s length):$(printf '%s\n' "$G61_ERR" | grep -cF "stride-hook: $G61_WARNING")|$(printf '%s' "$G61_OUT" | jq -r .systemMessage)"
+  done
+  g61_claim t2 "$G61_REPLY" 555 "" "curl -X POST -H \"A: b\" $G55_API/api/tasks/claim"; : > "$G61_D/.stride-env-cache"
+  printf "TASK_ID='1'\nTASK_CLAIM_ID='555'\n" > "$G61_D/.stride-env-cache"; g61_nojq
+  assert_eq "61t: No jq: a claim whose URL follows a quote is not noticed, and prints nothing" "0|TASK_ID='1' TASK_CLAIM_ID='555' ||no" \
+    "$G61_RC|$G61_IDS||$(g61_warned)"
+
+  # --- 61q: the finder is stride's, both halves warn alike, the docs say it ---
+  G61_REF="$SCRIPT_DIR/../../stride/hooks/stride-hook.sh"
+  if [ -f "$G61_REF" ] && grep -q '^claim_json_objects() {' "$G61_REF"; then
+    for _g61_fn in claim_json_objects classify_claim_output; do
+      _g61_a=$(awk -v f="$_g61_fn() {" '$0 == f {on=1} on {print} on && /^}$/ {exit}' "$HOOK_SCRIPT")
+      _g61_b=$(awk -v f="$_g61_fn() {" '$0 == f {on=1} on {print} on && /^}$/ {exit}' "$G61_REF")
+      assert_eq "61q: $_g61_fn is stride's, byte for byte" "same" \
+        "$([ -n "$_g61_a" ] && [ "$_g61_a" = "$_g61_b" ] && echo same || echo differs)"
+    done
+  else
+    echo "  SKIP: 61q: ../stride/hooks/stride-hook.sh is not beside this checkout"
+  fi
+  if command -v pwsh > /dev/null 2>&1; then
+    g61_claim q1 "secret_reply_text" "" "" "" "$SCRIPT_DIR/stride-hook.ps1"
+    g61_lost "61q: the PowerShell half, for output with no reply, prints the same bytes: it"
+    g61_claim q2 "$G61_LISTING"$'\n'"$G61_REPLY" "" "" "" "$SCRIPT_DIR/stride-hook.ps1"
+    g61_saved "61q: the PowerShell half, for a listing before the reply,"
+    assert_eq "61q: with the bash half's env cache" "$G61_CLEAN_CACHE" "$(tr -d '\r' < "$G61_D/.stride-env-cache")"
+  else
+    echo "  SKIP: 61q: pwsh missing -- the cross-script comparison needs it"
+  fi
+  assert_contains "61q: stride-claiming-tasks says the claim command prints nothing but the reply" \
+    "**The claim command prints nothing but the reply.**" "$(cat "$SCRIPT_DIR/../skills/stride-claiming-tasks/SKILL.md")"
+  assert_contains "61q: the README names the warning" "could not save a claim id" "$(cat "$SCRIPT_DIR/../README.md")"
+  assert_contains "61q: so does SECURITY.md" "could not save a claim id" "$(cat "$SCRIPT_DIR/../SECURITY.md")"
+
+  kill "$G61_SRV_PID" 2>/dev/null || :
+  wait "$G61_SRV_PID" 2>/dev/null || :
+fi
+
+# ============================================================
 # Summary
 # ============================================================
 echo ""

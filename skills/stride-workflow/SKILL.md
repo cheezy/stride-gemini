@@ -728,7 +728,7 @@ A missing `## after_goal` section parses as a clean no-op; Step 8's History line
 
 ### Hook Environment Variables
 
-The server populates `hook.env` and the plugin forwards every key into the child process environment. The variable set differs by hook (`TASK_*` for the four task-scoped hooks, `GOAL_*` for `after_goal`); `BOARD_*`, `COLUMN_*`, `AGENT_NAME`, and `HOOK_NAME` are present across all five.
+The server populates `hook.env` and the plugin forwards these keys to the child environment; a claim's, only from a reply proven to be that task. The variable set differs by hook (`TASK_*` for the four task-scoped hooks, `GOAL_*` for `after_goal`); `BOARD_*`, `COLUMN_*`, `AGENT_NAME`, and `HOOK_NAME` are present across all five.
 
 | Variable | `before_doing` / `after_doing` / `before_review` / `after_review` | `after_goal` |
 |---|:---:|:---:|
@@ -739,7 +739,7 @@ The server populates `hook.env` and the plugin forwards every key into the child
 | `TASK_STATUS`, `TASK_COMPLEXITY`, `TASK_PRIORITY`, `TASK_NEEDS_REVIEW` | ✓ | — |
 | `GOAL_ID`, `GOAL_IDENTIFIER`, `GOAL_TITLE`, `GOAL_DESCRIPTION` | — | ✓ |
 
-Server-supplied values are the single source of truth — the plugin does not invent, derive, or look up any of these client-side. A key the server omits is exported as an empty string (defined-but-empty), never raised as an error.
+Server-supplied values are the single source of truth; the plugin derives none of them. A key the server omits is exported as an empty string (defined-but-empty), never raised as an error.
 
 ### Canonical Hook Examples
 
