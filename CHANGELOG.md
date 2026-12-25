@@ -23,6 +23,8 @@ The audit also found **zero** GitHub releases without a matching tag, so the rec
 
 ## [Unreleased]
 
+## [1.63.1] - 2026-12-24
+
 ### Fixed
 
 - **A claim keeps its claim id when the command prints other text** (D516, a port of stride D511). The claim hook read the command's whole output as one JSON document, so a directory listing before the curl, or a line after it, lost the claim id, the `.stride/.task-<IDENTIFIER>.json` file and the attachments with no warning. Text before the reply also left the previous task's `TASK_ID` in `.stride-env-cache`. The claim then sent no heartbeats and no step events and could expire during the work. The hook now takes the one claim reply out of that call's own output, also when the host moved a large output to a file, and out of `llmContent` when the tool response has no `stdout`. It never uses an object inside a reply that lost its beginning or end, and the check that the reply's task is the one being recorded is unchanged. `stride-hook.ps1` does the same.
