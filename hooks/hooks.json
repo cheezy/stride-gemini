@@ -11,6 +11,17 @@
             "description": "Refuses to end a turn while a completed task has gone unclaimed and Stride's Ready column still holds a claimable task"
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "name": "stride-user-wait-after-agent",
+            "type": "command",
+            "command": "${extensionPath}/hooks/stride-hook.sh user-wait-end AfterAgent",
+            "timeout": 5000,
+            "description": "Waiting signal (port of stride W3378): ends a wait still open when the turn ends. Never reads stdin or holds the turn, prints nothing, always exits 0"
+          }
+        ]
       }
     ],
     "AfterTool": [
@@ -47,6 +58,26 @@
             "command": "${extensionPath}/hooks/stride-hook.sh heartbeat-post",
             "timeout": 5000,
             "description": "Claim heartbeat (port of stride W3188/W3189): posts at most once a minute while a task is claimed, and prints the fixed stop message once after a 409 claim_released, claim_expired or not_claim_holder. Never reads stdin; always exits 0"
+          },
+          {
+            "name": "stride-user-wait-after-tool",
+            "type": "command",
+            "command": "${extensionPath}/hooks/stride-hook.sh user-wait-end AfterTool",
+            "timeout": 5000,
+            "description": "Waiting signal (port of stride W3378): ends an open wait when a tool finishes, as Gemini runs no call before every prompt is answered. Never reads stdin, prints nothing, always exits 0"
+          }
+        ]
+      }
+    ],
+    "BeforeAgent": [
+      {
+        "hooks": [
+          {
+            "name": "stride-user-wait-before-agent",
+            "type": "command",
+            "command": "${extensionPath}/hooks/stride-hook.sh user-wait-end BeforeAgent",
+            "timeout": 5000,
+            "description": "Waiting signal (port of stride W3378): ends an open wait at the user's next prompt, the first event after a no that stopped the turn. Never reads stdin, prints nothing, always exits 0"
           }
         ]
       }
@@ -97,6 +128,39 @@
             "command": "${extensionPath}/hooks/stride-hook.sh heartbeat",
             "timeout": 5000,
             "description": "Claim heartbeat (port of stride W3188): posts at most once a minute while a task is claimed. Never reads stdin, prints nothing, always exits 0"
+          },
+          {
+            "name": "stride-user-wait-before-tool",
+            "type": "command",
+            "command": "${extensionPath}/hooks/stride-hook.sh user-wait-end BeforeTool",
+            "timeout": 5000,
+            "description": "Waiting signal (port of stride W3378): ends an open wait at the next tool call, once it is 1 to 2 seconds old. Never reads stdin, prints nothing, always exits 0"
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "name": "stride-user-wait",
+            "type": "command",
+            "command": "${extensionPath}/hooks/stride-hook.sh user-wait Notification",
+            "timeout": 5000,
+            "description": "Waiting signal (port of stride W3378): reports that Gemini CLI waits for the user, for a tool permission or an ask_user question, while a task is claimed. Reads only notification_type and details.type, never the message or the command. Prints nothing; always exits 0"
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "name": "stride-user-wait-session-end",
+            "type": "command",
+            "command": "${extensionPath}/hooks/stride-hook.sh user-wait-end SessionEnd",
+            "timeout": 5000,
+            "description": "Waiting signal (port of stride W3378): ends an open wait when the session ends. Never reads stdin, prints nothing, always exits 0"
           }
         ]
       }

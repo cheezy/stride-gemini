@@ -1,6 +1,6 @@
 # Security Model
 
-This document describes what the **stride-gemini** extension sends over the network for its claim heartbeat and its session signal, for a reviewer deciding whether to install it. Every claim is backed by the extension's own code: [`hooks/stride-hook.sh`](hooks/stride-hook.sh), its PowerShell twin [`hooks/stride-hook.ps1`](hooks/stride-hook.ps1), and [`hooks/hooks.json`](hooks/hooks.json).
+This document describes what the **stride-gemini** extension sends over the network for its claim heartbeat, session signal, step events and waiting signal, for a reviewer deciding whether to install it. Every claim is backed by the extension's own code: [`hooks/stride-hook.sh`](hooks/stride-hook.sh), its PowerShell twin [`hooks/stride-hook.ps1`](hooks/stride-hook.ps1), and [`hooks/hooks.json`](hooks/hooks.json).
 
 ## Trust boundary
 
@@ -42,6 +42,17 @@ While a task is claimed, the hooks post step events (W3333, a port of stride W32
 - **Local files:** `.stride/.step-sent.*` (empty markers), `.stride/.agent-step.*` (a start time in milliseconds) and `.stride/.heartbeat-body.*` (removed after each post). Neither a symlinked `.stride/` nor a symlinked outcomes file or stamp is read. Log lines are tagged `step=<name>` and carry fixed fields only; never a body, a reason or the token.
 - **What reaches the model:** nothing. The phases print nothing and always exit 0.
 - **Opt-out:** the heartbeat's opt-outs turn them off too.
+
+## The waiting signal
+
+While a task is claimed, the hooks tell the server when Gemini asks the user something and when the agent goes on (W3391, a port of stride W3378).
+
+- **Request:** `POST /api/tasks/<id>/activity` with the heartbeat's headers, hosts, token handling and 2-second limit, and the body `{"claim_id":<n>,"events":[<event>],"client":{"plugin":"stride-gemini","version":"<v>"}}`. `<event>` is one of three fixed texts: `{"step":"user_wait","state":"started","kind":"permission"}`, the same with `"kind":"question"`, and `{"step":"user_wait","state":"finished"}`.
+- **What is read:** the event's name is a fixed word in `hooks/hooks.json`. From the `Notification` input the script takes two fields, `notification_type` and `details.type`, inside `jq` (the PowerShell twin's JSON parser), and only compares them with fixed names. That input also holds the message, the command and, for an edit, file contents; nothing of those leaves the parser. The hooks that end a wait never read their input.
+- **Never sent, logged or stored:** the prompt or question, the answer, the notification's message, the command, file contents, the tool's name and the session id.
+- **Local files:** `.stride/.user-wait.<task>.<claim>.main` (the kind and the time it opened), `.stride/.user-wait-on.<task>.<claim>` (the kind the server was told), `.stride/.user-wait-lock.<task>.<claim>` (a process number and a random value) and `.stride/.user-wait-refused.<task>.<claim>`; the PowerShell twin's child also leaves empty `.stride/.user-wait-child.*` output files. Completing the task removes the first two, and the next claim removes all of an older claim's. Log lines in `.stride/heartbeat.log` carry `step=user_wait` and fixed fields only.
+- **No decision:** the waiting commands print nothing and always exit 0, also on an error of their own, so they never approve, deny or change a request. Gemini's `Notification` hook can only watch.
+- **Opt-out:** `STRIDE_LIVE_REPORTING` and `live_reporting: off` turn it off too.
 
 ## Other network calls
 

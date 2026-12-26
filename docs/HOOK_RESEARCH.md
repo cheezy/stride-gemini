@@ -416,3 +416,96 @@ with the wait window) could not be run. Nothing below is a runtime observation.
 4. Run the end-to-end check: run `/stride:work-continuously` with an empty Ready column, add a task, and confirm the
    agent claims it without user input; then complete a `needs_review` task, approve it on the board, and confirm the
    loop carries on.
+
+# Addendum (W3391): when Gemini CLI waits for the user — read, not measured
+
+stride W3378 reports `user_wait` while the agent waits for the user: a start when a prompt opens and an end when the
+agent goes on. This addendum records which Gemini CLI hooks can stand in for Claude Code's, what this port does with
+them, and what it cannot see.
+
+## CLI version: 0.74.1, read and not run
+
+`gemini` was not installed on the machine this was written on, so nothing below was seen in a running session. It is
+from the source of the newest stable release on 2026-12-26,
+[v0.74.1](https://github.com/google-gemini/gemini-cli/tree/v0.74.1). File names below are under `packages/core/src`
+there, unless they start with `packages/`.
+
+## The three open questions
+
+1. **Does the notification come before or after the prompt, and also for a request settled by a rule?** Before, and
+   not for a rule. The order for one call is `BeforeTool`, the policy check, `Notification`, the prompt, the tool,
+   `AfterTool`. The scheduler waits for the notification hooks and only then marks the call as awaiting approval
+   (`scheduler/confirmation.ts`), and it gets there only when the policy's decision is to ask the user
+   (`scheduler/scheduler.ts`). A call that a rule allows or denies, or an edit that auto-edit mode accepts, sends none.
+2. **Do the tool hooks run for `ask_user`?** `BeforeTool` does. `AfterTool` does only when the question was answered.
+   `ask_user` also sends the `ToolPermission` notification, with `details.type` set to `ask_user` (`tools/ask-user.ts`).
+3. **What runs after a no?** No hook for that call: it is cancelled and never executed, and the calls still queued
+   behind it are cancelled too. If other calls of the message were allowed, their `AfterTool` follows and the turn goes
+   on. If all were refused, the turn stops without an `AfterAgent`
+   (`packages/cli/src/ui/hooks/useGeminiStream.ts`), so the next event is `BeforeAgent` at the user's next prompt, or
+   `SessionEnd`. A dismissed question behaves the same.
+
+## Decisions
+
+### What starts a wait
+
+| Hook | Condition | Kind |
+|---|---|---|
+| `Notification` | `notification_type` is `ToolPermission` and `details.type` is `ask_user` | `question` |
+| `Notification` | `notification_type` is `ToolPermission` and `details.type` is any other text | `permission` |
+
+`ToolPermission` is the only notification type in 0.74.1. The other detail types are `edit`, `exec`, `mcp`, `info`,
+`exit_plan_mode` and `sandbox_expansion`: each asks for leave to go on. The entry has no matcher, because Gemini
+ignores one on this event; the script checks the type itself. `BeforeTool` starts nothing: it runs before the policy
+decides, and the notification covers `ask_user`.
+
+### What ends a wait
+
+| Hook | When |
+|---|---|
+| `AfterTool`, any tool | a tool finished, so every prompt of its group was answered |
+| `BeforeTool`, any tool | the agent's next tool call, once the wait has been open for 1 to 2 seconds |
+| `AfterAgent` | the turn ended |
+| `BeforeAgent` | the user's next prompt, the first event after a no that stopped the turn |
+| `SessionEnd` | the session ended |
+
+- **Several prompts.** Gemini runs the calls of a message in parallel groups. It sends the notification of every call in
+  a group up front, shows the prompts one at a time and runs none of the calls until all are answered. The first answer
+  therefore runs no hook, and the first `AfterTool` comes after the last answer. One record per claim is enough. An edit
+  (`replace`, `write_file`) or a call with `wait_for_previous` is a group of its own: it is asked, run and ended before
+  the next one, so each is a wait of its own.
+- **The 1 to 2 seconds.** The `BeforeTool` hooks of one group's calls run together, so the hook of a call beside the
+  one that needs permission may finish just after the prompt was reported. It must not end that prompt. The scripts
+  compare whole seconds and leave a record alone while the difference is below 2.
+- **An `AfterTool` end goes out a second later.** The hooks of one event run in parallel. When the call that needed
+  permission was the completion, the entry that records the completion runs beside this one, and the server refuses a
+  report on a claim that is over. The second lets the record be written, and then nothing is sent.
+- **The hooks that end a wait read no input.** The event name is an argument of each command in `hooks/hooks.json`.
+- **Output.** Gemini waits until a hook's output is closed, not only until it exits, so the background worker is
+  started with its standard output and standard error redirected.
+
+### What stays undetected
+
+- **The answer itself.** After a yes the wait lasts until a tool finishes, so a command that runs for ten minutes shows
+  as ten minutes of waiting.
+- **Which agent asked.** A subagent's calls run the same hooks with the main session's id, and no field names the
+  subagent. The session counts as one agent, so when subagents run in parallel, the work of one can end the wait of
+  another. `BeforeAgent` and `AfterAgent` do not run for a subagent.
+- **A turn stopped at the prompt.** The wait lasts until the user's next prompt, the end of the session or the next
+  claim.
+- **A tool that throws** has no `AfterTool`; the agent's next event ends the wait.
+- **A second question about one call.** When a command fails in the sandbox, Gemini asks again while a call beside it
+  may finish, which ends the wait early.
+- **A question written as plain text.**
+
+**Re-measure** when a Gemini CLI can be run, in a throwaway project with a test board and no real credentials. Record
+`gemini --version`, then:
+
+1. Register a hook on each event above that writes only its event name, `notification_type`, `details.type` and the
+   tool name, with a timestamp, to a local file. Never the whole input.
+2. Ask for a command that needs permission and say yes, then no, then press Esc. Note which events follow each.
+3. Allow a command by a rule and confirm that no notification arrives.
+4. Ask for two commands in one message, and note whether both notifications come before the first prompt. Then ask
+   for two edits, and note whether the second is asked only after the first has run.
+5. Have the agent call `ask_user`; answer one question and dismiss another.
+6. Claim a test task, repeat step 2, and watch the agent's card on `/agents`.

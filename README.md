@@ -411,6 +411,26 @@ The hooks also report how your `## after_doing` and `## before_review` sections 
 - **Timed out.** Gemini kills the hook at its 300-second timeout, so a command still running when the hook is 290 seconds old is reported `failed` with `reason_code: timed_out` at that moment. Unlike stride, nothing is stopped or skipped: the command runs on, and if it still ends before the host's timeout the real outcome follows. `STRIDE_HOOK_TIMEOUT_OVERRIDE` (seconds) can only shorten the 290.
 - **Never in the way.** The `started`, `finished` and `failed` posts and `complete started` of one hook run share 2 seconds; once one of them gets no answer or the 2 seconds are used up, that run sends no more. The `timed_out` post is bounded by what is left of the 2 seconds but does not count against them, so a slow answer to it does not drop the real outcome. Nothing changes the hook's exit code or output. A `409` stops the posts for the claim, with the stop message above (never for `before_review`, whose task is already completed). The heartbeat's opt-outs turn outcomes off too.
 
+### The waiting signal
+
+While you hold a claim, the hooks tell Stride when Gemini stops to ask you something and when it goes on, so the agent's card on `/agents` shows **Waiting for you** (W3391, a port of stride W3378).
+
+- **When it starts.** When Gemini is about to show a permission prompt or an `ask_user` question (the `Notification` hook, type `ToolPermission`). A question is reported as the kind `question`, anything else as `permission`. The report goes out a second later, so a prompt that is over within that second is not shown.
+- **When it ends.** When the agent goes on: when a tool finishes (`AfterTool`), at its next tool call (`BeforeTool`), when the turn ends (`AfterAgent`), at your next prompt (`BeforeAgent`) or at the end of the session (`SessionEnd`). With several prompts open the wait ends once, after the last answer, because Gemini runs none of those calls before every prompt is answered. A heartbeat never ends it.
+- **What is sent.** `POST /api/tasks/<id>/activity` with the step events' headers, token handling, hosts and body, and one of these events: `{"step":"user_wait","state":"started","kind":"permission"}`, the same with `"kind":"question"`, or `{"step":"user_wait","state":"finished"}`. Never the prompt, the command, the tool's name or your answer.
+- **Never in the way.** The hooks print nothing and always exit 0, so Gemini shows its own prompt and your answer stands. The post runs in the background with a 2-second limit. In bash the signal needs `jq`.
+- **An older server.** One that does not know the signal answers `404` or `422`. The hooks then send no more waiting signals for that claim, and the heartbeats go on.
+- **Opting out.** The heartbeat's opt-outs turn it off too: `STRIDE_LIVE_REPORTING` set to `0`, `false`, `off` or `no`, or a `live_reporting: off` line in `.stride.md` outside a code fence.
+- **Both twins.** `hooks/stride-hook.ps1` sends the same bytes; the posts run in a `user-wait-sync` child process.
+
+What it cannot promise. This was read in the source of Gemini CLI 0.74.1, not seen in a running session; [docs/HOOK_RESEARCH.md](docs/HOOK_RESEARCH.md) (W3391) has the details:
+
+- **A subagent's work can end the wait early.** Gemini's hook input names no subagent, so the session counts as one agent. When two subagents run at once, one that goes on ends the wait of the other, whose prompt may still be open.
+- **A little long.** Gemini has no event for your answer. After a yes the wait lasts until a tool finishes, so a long approved command still shows as waiting.
+- **A turn you stop at a prompt** has no event of its own. When you refuse every call of a message, the wait lasts until your next prompt, the end of the session or the next claim.
+- **Not seen at all:** a question written as plain text.
+- **Two sessions in one project directory** share `.stride/`, so one session going on can end the other's wait.
+
 ### Environment Variable Caching
 
 After a successful task claim, hook scripts extract task metadata (TASK_ID, TASK_IDENTIFIER, TASK_TITLE, etc.) from the API response and cache them to `.stride-env-cache`. Subsequent hooks can reference these variables in `.stride.md` commands (e.g., `$TASK_IDENTIFIER`). The cache is cleaned up after the `after_review` hook.

@@ -2743,8 +2743,9 @@ Assert-Eq "15n: AfterAgent is registered" $true ($hj.hooks.PSObject.Properties.N
 $g15Entries = @($hj.hooks.AfterAgent | ForEach-Object { $_.hooks } )
 Assert-Eq "15n: it points at the stop gate" 1 `
     (@($g15Entries | Where-Object { $_.command -match 'stride-stop-gate\.sh$' })).Count
-Assert-Eq "15n: it uses the extensionPath convention" 1 `
-    (@($g15Entries | Where-Object { $_.command -like '${extensionPath}/*' })).Count
+# (W3391) The second command is the waiting signal's, which never holds the turn.
+Assert-Eq "15n: both its commands use the extensionPath convention, and the second only ends a wait" '2 True' `
+    "$((@($g15Entries | Where-Object { $_.command -like '${extensionPath}/*' })).Count) $($g15Entries[1].command -clike '*/stride-hook.sh user-wait-end AfterAgent')"
 Assert-Eq "15n: it carries no tool matcher" 0 `
     (@($hj.hooks.AfterAgent | Where-Object { $_.PSObject.Properties.Name -contains 'matcher' })).Count
 # Only the .sh is registered: the bash half execs the .ps1 on native Windows,
@@ -6075,6 +6076,316 @@ $env:STRIDE_HOOK_TIMEOUT_OVERRIDE = '1'
 $g29R = Invoke-G28Complete $g29D
 Remove-Item Env:\STRIDE_HOOK_TIMEOUT_OVERRIDE
 Assert-Eq "29h: a slow timed_out post still leaves the real outcome" 'True' ([string]((Get-G29Events).Contains('"state":"finished"')))
+Reset-G28
+
+# ============================================================
+# Test Group 32: W3391 -- the waiting signal (PowerShell)
+# ============================================================
+# Mirrors bash Group 62 against Group 28's stand-in, which is still running;
+# bash 62n drives both scripts against one server and compares the bytes.
+Write-Host ""
+Write-Host "=== Test Group 32: W3391 waiting for the user (PowerShell) ==="
+
+# 32a: every waiting command of hooks.json is one this script knows.
+$g32Hooks = Get-Content -Raw (Join-Path $ScriptDir 'hooks.json') | ConvertFrom-Json
+$g32Reg = @(foreach ($g32P in $g32Hooks.hooks.PSObject.Properties) {
+        foreach ($g32G in $g32P.Value) { foreach ($g32H in $g32G.hooks) {
+                if ($g32H.command -match 'stride-hook\.sh (user-wait.*)$') { "$($g32P.Name)=$($Matches[1])" } } } })
+Assert-Eq "32a: the waiting hooks run for these events, each named in its command" (
+    'AfterAgent=user-wait-end AfterAgent|AfterTool=user-wait-end AfterTool|BeforeAgent=user-wait-end BeforeAgent|' +
+    'BeforeTool=user-wait-end BeforeTool|Notification=user-wait Notification|SessionEnd=user-wait-end SessionEnd') (($g32Reg | Sort-Object) -join '|')
+
+function New-G32Project { param([string]$Name) return (New-G28Project "g32$Name" -Claimed) }
+function Invoke-G32Raw {
+    param([string]$Dir, [string]$Phase, [string]$Text)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-HookScript -InputJson $Text -Phase $Phase -ProjectDir $Dir
+    $sw.Stop()
+    return @{ Out = "$($r.ExitCode)|$($r.Stdout)$($r.Stderr)"; Ms = $sw.ElapsedMilliseconds }
+}
+# A hook input; every value but the two types is a sentinel.
+function Get-G32Input {
+    param([string]$Event, [string]$What = '', [string]$Type = 'ToolPermission')
+    $o = @{ session_id = 'G32SESSIONSENTINEL'; hook_event_name = $Event; prompt = 'G32PROMPTSENTINEL' }
+    if ($Event -ceq 'Notification') {
+        $o['notification_type'] = $Type; $o['message'] = 'G32MESSAGESENTINEL'
+        $o['details'] = @{ type = $What; title = 'G32TITLESENTINEL'; command = "G32COMMANDSENTINEL Bearer $g28Token"; fileDiff = 'G32DIFFSENTINEL' }
+    } else {
+        $o['tool_name'] = 'run_shell_command'; $o['tool_input'] = @{ command = "G32INPUTSENTINEL Bearer $g28Token" }
+    }
+    return ($o | ConvertTo-Json -Compress -Depth 5)
+}
+function Invoke-G32Ask { param([string]$Dir, [string]$What = 'exec', [string]$Type = 'ToolPermission') return (Invoke-G32Raw $Dir 'user-wait Notification' (Get-G32Input 'Notification' $What $Type)) }
+function Invoke-G32End { param([string]$Dir, [string]$Event = 'AfterTool') return (Invoke-G32Raw $Dir "user-wait-end $Event" (Get-G32Input $Event)) }
+# The user_wait reports received so far, as "started:permission finished".
+function Get-G32Seen {
+    return (@(Get-G28Bodies | ForEach-Object { ($_ | ConvertFrom-Json).events } | Where-Object { $_.step -ceq 'user_wait' } | ForEach-Object {
+                if ($_.PSObject.Properties.Match('kind').Count) { "$($_.state):$($_.kind)" } else { $_.state } }) -join ' ')
+}
+# Waits for N requests, then long enough for a wrong one, and for a record to be
+# old enough that the next BeforeTool ends it.
+function Wait-G32 { param([int]$N) $null = Wait-G28 $N 120; Start-Sleep -Milliseconds 2500; return (Get-G32Seen) }
+# The plugin's own records, without the pair and the children's output files.
+function Get-G32Files {
+    param([string]$Dir)
+    return (@(Get-ChildItem -Force -LiteralPath (Join-Path $Dir '.stride') -Filter '.user-wait*' |
+                Where-Object { $_.Name -cnotmatch '^\.user-wait-child\.' } | ForEach-Object { $_.Name.Replace('.4242.777', '') } | Sort-Object -CaseSensitive) -join ' ')
+}
+# Runs $Calls (each an array of phase and input) at the same moment, or $GapMs
+# apart.
+function Invoke-G32Together {
+    param([string]$Dir, [object[]]$Calls, [int]$GapMs = 0)
+    $procs = @(foreach ($c in $Calls) {
+            $psi = [System.Diagnostics.ProcessStartInfo]::new()
+            $psi.FileName = 'pwsh'
+            $psi.Arguments = "-NoProfile -File `"$HookScript`" $($c[0])"
+            $psi.RedirectStandardInput = $true
+            $psi.UseShellExecute = $false
+            $psi.Environment['GEMINI_PROJECT_DIR'] = $Dir
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $p.StandardInput.Write($c[1]); $p.StandardInput.Close()
+            if ($GapMs) { Start-Sleep -Milliseconds $GapMs }
+            $p })
+    foreach ($p in $procs) { $p.WaitForExit() }
+}
+$g32Exec = Get-G32Input 'Notification' 'exec'
+$g32After = Get-G32Input 'AfterTool'
+
+# 32b: a prompt and its answer.
+Reset-G28
+$g32D = New-G32Project 'b1'
+$g32R = Invoke-G32Ask $g32D
+Assert-Eq "32b: a permission prompt reports one start of the kind permission, silently" '0||started:permission' "$($g32R.Out)|$(Wait-G32 1)"
+$g32R = Invoke-G32End $g32D
+$null = Wait-G32 2
+$null = Invoke-G32End $g32D; $null = Invoke-G32End $g32D 'AfterAgent'
+Assert-Eq "32b: going on after the answer reports the end once" '0||started:permission finished|' "$($g32R.Out)|$(Wait-G32 2)|$(Get-G32Files $g32D)"
+Reset-G28
+$g32D = New-G32Project 'b2'
+$g32R = Invoke-G32Ask $g32D 'ask_user'
+Assert-Eq "32b: a question reports one start of the kind question, silently" '0||started:question' "$($g32R.Out)|$(Wait-G32 1)"
+$g32R = Invoke-G32End $g32D
+Assert-Eq "32b: a question is ended by the hook after ask_user" '0||started:question finished|' "$($g32R.Out)|$(Wait-G32 2)|$(Get-G32Files $g32D)"
+
+# A start, and the end after a tool, go out a second later. Counted from the exit
+# of the hook, a worker that did not wait is there within a few hundred ms.
+Reset-G28
+$g32D = New-G32Project 'b3'
+$null = Invoke-G32Ask $g32D
+$sw = [Diagnostics.Stopwatch]::StartNew(); $null = Wait-G28 1 120; $g32Ms = $sw.ElapsedMilliseconds
+Assert-Eq "32b: a start goes out a second after its hook ($g32Ms ms)" 'True' ([string]($g32Ms -ge 800))
+$null = Wait-G32 1
+$null = Invoke-G32End $g32D
+$sw = [Diagnostics.Stopwatch]::StartNew(); $null = Wait-G28 2 120; $g32Ms = $sw.ElapsedMilliseconds
+Assert-Eq "32b: the end after a tool goes out a second after its hook ($g32Ms ms)" 'True' ([string]($g32Ms -ge 800))
+
+# 32c: several prompts. No hook runs at the first answer; bash 62c says why.
+Reset-G28
+$g32D = New-G32Project 'c1'
+Invoke-G32Together $g32D @(@('user-wait Notification', $g32Exec), @('user-wait Notification', (Get-G32Input 'Notification' 'edit')))
+Assert-Eq "32c: two prompts at the same moment report one start" 'started:permission' (Wait-G32 1)
+$g32F = Join-Path $g32D '.stride/.user-wait.4242.777.main'
+[IO.File]::WriteAllText($g32F, "permission`n$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())`n")
+$null = Invoke-G32End $g32D 'BeforeTool'
+Assert-Eq "32c: answering the first of two prompts reports no end" 'started:permission|.user-wait-on .user-wait.main' "$(Wait-G32 1)|$(Get-G32Files $g32D)"
+Invoke-G32Together $g32D @(@('user-wait-end AfterTool', $g32After), @('user-wait-end AfterTool', $g32After))
+Assert-Eq "32c: two open prompts report one end, after the last is answered" 'started:permission finished' (Wait-G32 2)
+Reset-G28
+$g32D = New-G32Project 'c3'
+$null = Invoke-G32Ask $g32D; $null = Wait-G32 1
+$null = Invoke-G32Ask $g32D 'ask_user'; $null = Wait-G32 2
+$null = Invoke-G32End $g32D
+Assert-Eq "32c: a question after a permission reports the new kind, and one end" 'started:permission started:question finished' (Wait-G32 3)
+
+# 32d: ends without an answer, and the end of the turn.
+foreach ($g32C in @(
+        @('a refused prompt is ended by the next event of the same agent (its next tool call)', 'permission', 'BeforeTool'),
+        @("a refused prompt that stopped the turn is ended by the user's next prompt", 'permission', 'BeforeAgent'),
+        @('a dismissed question is ended by the next event of the same agent (its next tool call)', 'question', 'BeforeTool'),
+        @("a dismissed question that stopped the turn is ended by the user's next prompt", 'question', 'BeforeAgent'),
+        @('the end of the turn, reported by the hook after the agent, ends a wait that is still open', 'permission', 'AfterAgent'),
+        @('the end of the session ends a wait that is still open', 'permission', 'SessionEnd'))) {
+    Reset-G28
+    $g32D = New-G32Project 'd'
+    $null = Invoke-G32Ask $g32D $(if ($g32C[1] -ceq 'question') { 'ask_user' } else { 'exec' })
+    $null = Wait-G32 1
+    $g32R = Invoke-G32End $g32D $g32C[2]
+    Assert-Eq "32d: $($g32C[0])" "0||started:$($g32C[1]) finished|" "$($g32R.Out)|$(Wait-G32 2)|$(Get-G32Files $g32D)"
+}
+
+# 32e: what does not end a wait.
+Reset-G28
+$g32D = New-G32Project 'e'
+$g32F = Join-Path $g32D '.stride/.user-wait.4242.777.main'
+[IO.File]::WriteAllText($g32F, "permission`n1`n")
+foreach ($g32E in @('Notification', 'PreCompress', 'aftertool', '')) { $null = Invoke-G32Raw $g32D "user-wait-end $g32E" $g32After }
+Assert-Eq "32e: an event that means nothing here ends no wait" '.user-wait.main' (Get-G32Files $g32D)
+# A project for each, so the worker of one never sees the record of the next.
+foreach ($g32T in @('permission', "permission`nx", "permission`n99999999999", "permission`n9999999999999", "permission`n0899999999")) {
+    $g32D = New-G32Project "e$([guid]::NewGuid().ToString('N'))"
+    $g32F = Join-Path $g32D '.stride/.user-wait.4242.777.main'
+    [IO.File]::WriteAllText($g32F, "$g32T`n")
+    $null = Invoke-G32End $g32D 'BeforeTool'
+    Assert-Eq "32e: a record with no usable time counts as old [$($g32T.Replace("`n", ' '))]" 'False' ([string](Test-Path -LiteralPath $g32F))
+}
+$null = Wait-G32 0
+
+# 32f: what starts no wait.
+Reset-G28
+$g32D = New-G32Project 'f'
+foreach ($g32T in @('ToolPermission2', 'toolpermission', 'Idle')) { $null = Invoke-G32Ask $g32D 'exec' $g32T }
+Assert-Eq "32f: a notification of another type starts no wait" '0|' "$(Get-G28Quiet)|$(Get-G32Files $g32D)"
+foreach ($g32E in @('BeforeTool', 'AfterAgent', 'notification', '')) { $null = Invoke-G32Raw $g32D "user-wait $g32E" $g32Exec }
+$null = Invoke-G32End $g32D 'BeforeTool'; $null = Invoke-G32End $g32D
+Assert-Eq "32f: nor does an event that asks nothing, nor a call that a rule allowed" '0|' "$(Get-G28Quiet)|$(Get-G32Files $g32D)"
+$null = Invoke-G32Ask $g32D; $null = Invoke-G32End $g32D
+$g32S = Wait-G32 0
+Assert-Eq "32f: a request settled by a rule is ended by the next event" 'True|' "$(@('', 'started:permission finished') -ccontains $g32S)|$(Get-G32Files $g32D)"
+
+# 32g: the server.
+Reset-G28
+$g32D = New-G32Project 'g0'
+$g32Fast = (Invoke-G32Ask $g32D).Ms
+$null = Wait-G32 1
+Reset-G28 '202 5'
+$g32D = New-G32Project 'g1'
+$g32R = Invoke-G32Ask $g32D
+Assert-Eq "32g: a server that never answers does not delay the hook ($($g32R.Ms) ms against $g32Fast ms)" '0||True' "$($g32R.Out)|$(($g32R.Ms - $g32Fast) -lt 1500)"
+$null = Wait-G28 1 120
+$g32R = Invoke-G32End $g32D 'AfterAgent'
+Assert-Eq "32g: nor the hook of the end ($($g32R.Ms) ms)" '0||True' "$($g32R.Out)|$(($g32R.Ms - $g32Fast) -lt 1500)"
+Set-Content -LiteralPath $g28Ctl -Value '202 0' -NoNewline
+Assert-Eq "32g: the end of an unanswered start is still sent" 'started:permission finished' (Wait-G32 2)
+Reset-G28 '500 0'
+$g32D = New-G32Project 'g2'
+$g32R = Invoke-G32Ask $g32D
+$g32S = Wait-G32 1
+Set-Content -LiteralPath $g28Ctl -Value '202 0' -NoNewline
+Assert-Eq "32g: a server error leaves the hook silent with exit 0" '0||started:permission' "$($g32R.Out)|$g32S"
+$g32D = New-G32Project 'g3'
+[IO.File]::WriteAllText((Join-Path $g32D '.stride_auth.md'), "- **API URL:** ``http://127.0.0.1:1```n- **API Token:** ``$g28Token```n")
+$g32R = Invoke-G32Ask $g32D; Start-Sleep -Milliseconds 2500
+Assert-Eq "32g: a server that cannot be reached leaves the hook silent with exit 0" '0|0|' "$($g32R.Out)$((Invoke-G32End $g32D 'AfterAgent').Out)"
+Reset-G28
+$g32D = New-G32Project 'g4'
+[IO.File]::WriteAllText((Join-Path $g32D '.stride/.user-wait-lock.4242.777'), "dead.1`n")
+$null = Invoke-G32Ask $g32D
+Assert-Eq "32g: a lock left by a dead worker is taken over and released" 'started:permission|False' "$(Wait-G32 1)|$(Test-Path -LiteralPath (Join-Path $g32D '.stride/.user-wait-lock.4242.777'))"
+Set-Content -LiteralPath $g28Ctl -Value '500 0' -NoNewline
+$null = Invoke-G32End $g32D; $null = Wait-G32 2
+Set-Content -LiteralPath $g28Ctl -Value '202 0' -NoNewline
+$null = Invoke-G32End $g32D 'BeforeTool'
+Assert-Eq "32g: an end the server failed on is sent again at the next event" 'started:permission finished finished|' "$(Wait-G32 3)|$(Get-G32Files $g32D)"
+Reset-G28
+$g32D = New-G32Project 'g5'
+$null = Invoke-G32Ask $g32D; $null = Wait-G32 1
+Set-Content -LiteralPath $g28Ctl -Value '409 0' -NoNewline
+$null = Invoke-G32End $g32D
+Assert-Eq "32g: a claim that is over stops the reports as for a heartbeat" 'started:permission finished|4242:777|' (
+    "$(Wait-G32 2)|$(@(Get-Content (Join-Path $g32D '.stride/.heartbeat-stopped') -ErrorAction SilentlyContinue) -join '')|$(Get-G32Files $g32D)")
+$null = Invoke-G32Ask $g32D
+Assert-Eq "32g: and the next prompt sends nothing" 'started:permission finished|' "$(Wait-G32 2)|$(Get-G32Files $g32D)"
+
+# 32h: nothing to report to.
+function Assert-G32Nothing {
+    param([string]$Label, [string]$Dir)
+    Reset-G28
+    $a = Invoke-G32Ask $Dir
+    $kept = "$(Get-G28Quiet)|$(Get-G32Files $Dir)"
+    $b = Invoke-G32End $Dir 'AfterAgent'
+    Assert-Eq "32h: $Label" '0||0||0||0|' "$($a.Out)|$kept|$($b.Out)|$(Get-G28Quiet)|$(Get-G32Files $Dir)"
+}
+$g32D = New-G32Project 'h1'; Remove-Item -Force (Join-Path $g32D '.stride-env-cache')
+Assert-G32Nothing "nothing is sent without a claimed task" $g32D
+$g32D = New-G32Project 'h2'; [IO.File]::WriteAllText((Join-Path $g32D '.stride-env-cache'), "TASK_ID='4242'`n")
+Assert-G32Nothing "nothing is sent for a claim that has no claim id" $g32D
+$g32D = New-G32Project 'h3'; [IO.File]::WriteAllText((Join-Path $g32D '.stride/.heartbeat-completed'), "4242:777`n")
+Assert-G32Nothing "nothing is sent for a completed task" $g32D
+$g32D = New-G32Project 'h4'; $env:STRIDE_LIVE_REPORTING = '0'
+Assert-G32Nothing "nothing is sent with live reporting off in the environment" $g32D
+Remove-Item Env:STRIDE_LIVE_REPORTING
+$g32D = New-G32Project 'h5'; [IO.File]::WriteAllText((Join-Path $g32D '.stride.md'), "live_reporting: off`n")
+Assert-G32Nothing "nothing is sent with live reporting off in .stride.md" $g32D
+Reset-G28
+$g32D = New-G32Project 'h6'
+$null = Invoke-G32Ask $g32D; $null = Wait-G32 1
+[IO.File]::WriteAllText((Join-Path $g32D '.stride.md'), "live_reporting: off`n")
+$null = Invoke-G32End $g32D
+Assert-Eq "32h: turned off during a wait, no end is sent and the record is cleared" 'started:permission|' "$(Wait-G32 1)|$(Get-G32Files $g32D)"
+
+# 32i: the claim's own end and the next claim. `post` still reads its input.
+Reset-G28
+$g32D = New-G32Project 'i1'
+$null = Invoke-G32Ask $g32D; $null = Wait-G32 1
+$g32In = @{ session_id = 's'; tool_name = 'run_shell_command'; tool_input = @{ command = "curl -sS -X PATCH $g28Api/api/tasks/4242/complete -d @p.json | tee r.json" }
+    tool_response = @{ stdout = '{"data":{"id":4242,"identifier":"W9001","needs_review":true},"hooks":[]}' } } | ConvertTo-Json -Compress -Depth 5
+$null = Invoke-G32Raw $g32D 'post' $g32In
+Assert-Eq "32i: completing the task clears the plugin's record of the wait, and sends no end" 'True||started:permission' (
+    "$(Test-Path -LiteralPath (Join-Path $g32D '.stride/.heartbeat-completed'))|$(Get-G32Files $g32D)|$(Wait-G32 1)")
+Reset-G28
+$g32D = New-G32Project 'i2'
+$null = Invoke-G32Ask $g32D; $null = Wait-G32 1
+Set-Content -LiteralPath $g28Ctl -Value '409 0' -NoNewline
+# `post` starts later, so only the end's own second lets the completion be recorded first.
+Invoke-G32Together $g32D @(@('user-wait-end AfterTool', $g32After), @('post', $g32In.Replace('"needs_review\":true', '"needs_review\":false'))) 700
+Assert-Eq "32i: a completion that needed permission reports no end and stops no agent" 'started:permission|False' "$(Wait-G32 1)|$(Test-Path -LiteralPath (Join-Path $g32D '.stride/.heartbeat-stopped'))"
+Reset-G28
+$g32D = New-G32Project 'i3'
+foreach ($g32F in @('.user-wait.4242.700.main', '.user-wait-on.4242.700', '.user-wait-lock.4242.700', '.user-wait-refused.4242.700', '.user-wait-child.x.out')) {
+    [IO.File]::WriteAllText((Join-Path $g32D ".stride/$g32F"), "permission`n")
+}
+$null = Invoke-G28Claim $g32D ($g28Resp.Replace('777', '778'))
+Assert-Eq "32i: the next claim starts with no wait open" '0' ([string]@(Get-ChildItem -Force -LiteralPath (Join-Path $g32D '.stride') -Filter '.user-wait*').Count)
+$null = Wait-G28 1
+
+# 32j: an older server.
+foreach ($g32S in @('422', '404')) {
+    Reset-G28 "$g32S 0"
+    $g32D = New-G32Project 'j'
+    $null = Invoke-G32Ask $g32D; $null = Wait-G32 1
+    $null = Invoke-G32End $g32D; $null = Invoke-G32Ask $g32D
+    Assert-Eq "32j: a refusal by an older server stops the waiting signal for that claim ($g32S)" 'started:permission|.user-wait-refused' "$(Wait-G32 1)|$(Get-G32Files $g32D)"
+    Reset-G28
+    Remove-Item -Force (Join-Path $g32D '.stride/.heartbeat-last') -ErrorAction SilentlyContinue
+    $null = Invoke-G32Raw $g32D 'heartbeat' ''
+    $null = Wait-G28 1 120
+    Assert-Eq "32j: heartbeats go on after an older server refused the waiting signal ($g32S)" 'True' ([string]([string](Get-G28Last).body).Contains('{"step":"heartbeat"}'))
+}
+Reset-G28
+$null = Invoke-G28Claim $g32D ($g28Resp.Replace('777', '778'))
+$null = Wait-G28 1; Reset-G28
+$null = Invoke-G32Ask $g32D
+Assert-Eq "32j: the claim after a refusal tries the waiting signal again" 'started:permission' (Wait-G32 1)
+
+# 32k: what is sent and stored.
+Reset-G28
+$g32D = New-G32Project 'k'
+$null = Invoke-G32Ask $g32D; $null = Wait-G32 1
+Assert-Eq "32k: the request body holds only the fields the waiting signal page lists (start)" ('{"claim_id":777,"events":[{"step":"user_wait","state":"started","kind":"permission"}],' + $g28Client + '}') ([string](Get-G28Last).body)
+Assert-Eq "32k: to the task's route with the token from .stride_auth.md" "/api/tasks/4242/activity|Bearer $g28Token" "$((Get-G28Last).path)|$((Get-G28Last).auth)"
+$null = Invoke-G32End $g32D; $null = Wait-G32 2
+Assert-Eq "32k: the request body holds only the fields the waiting signal page lists (end)" ('{"claim_id":777,"events":[{"step":"user_wait","state":"finished"}],' + $g28Client + '}') ([string](Get-G28Last).body)
+Set-Content -LiteralPath $g28Ctl -Value '500 0' -NoNewline
+$null = Invoke-G32Ask $g32D 'ask_user'; $null = Wait-G32 3
+$g32All = (@(Get-G28Bodies) -join '|') + ((Get-ChildItem -Force -Recurse -File -LiteralPath (Join-Path $g32D '.stride') |
+            Where-Object { $_.Name -notlike '.outcomes-*' } | ForEach-Object { $_.Name + [IO.File]::ReadAllText($_.FullName) }) -join '|')
+Assert-Eq "32k: no prompt text, command or tool name reaches the body, the log or a file" 'True|False' (
+    "$($g32All.Contains('step=user_wait http=500'))|$($g32All -cmatch 'G32[A-Z]+SENTINEL|ask_user|run_shell_command|g28_fake_tok')")
+
+# 32l: broken hook input.
+Reset-G28
+foreach ($g32T in @('', 'not json', '<x/>', '{"notification_type":"ToolPermission","details":{"type":"ex', '{}', '[1]', '7', 'null', '"ToolPermission"', '{"details":{"type":"exec"}}',
+        '{"notification_type":7,"details":{"type":"exec"}}', '{"notification_type":["ToolPermission"],"details":{"type":"exec"}}', '{"notification_type":"ToolPermission"}',
+        '{"notification_type":"ToolPermission","details":null}', '{"notification_type":"ToolPermission","details":"ask_user"}', '{"notification_type":"ToolPermission","details":{}}',
+        '{"notification_type":"ToolPermission","details":{"type":7}}', '{"notification_type":"ToolPermission","details":{"type":""}}')) {
+    $g32D = New-G32Project "l$([guid]::NewGuid().ToString('N'))"
+    $g32F = Join-Path $g32D '.stride/.user-wait.4242.777.main'
+    $g32Got = (Invoke-G32Raw $g32D 'user-wait Notification' $g32T).Out + '|' + (Get-G32Files $g32D)
+    [IO.File]::WriteAllText($g32F, "permission`n1`n")
+    $g32Got += '|' + (Invoke-G32Raw $g32D 'user-wait-end BeforeTool' $g32T).Out + '|' + (Test-Path -LiteralPath $g32F)
+    Assert-Eq "32l: empty, broken or incomplete hook input starts nothing, and an end needs none: '$g32T'" '0|||0||False' $g32Got
+}
+Assert-Eq "32l: and none of them sends anything" '0' ([string](Get-G28Quiet))
 Reset-G28
 
 Stop-Job $g28Job -ErrorAction SilentlyContinue

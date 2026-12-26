@@ -23,6 +23,13 @@ The audit also found **zero** GitHub releases without a matching tag, so the rec
 
 ## [Unreleased]
 
+### Added
+
+- **The waiting signal** (W3391, a port of stride W3378). While a task is claimed, the hooks tell Stride when Gemini CLI stops to ask you something and when it goes on, so the agent's card on `/agents` shows **Waiting for you**. A new entry in `hooks/hooks.json` on `Notification` starts a wait; new entries on `BeforeTool`, `AfterTool`, `AfterAgent`, `BeforeAgent` and `SessionEnd` end it. They print nothing and exit 0, so Gemini's own prompt and your answer are unchanged.
+- **What is sent.** `POST /api/tasks/:id/activity` with `{"step":"user_wait","state":"started","kind":"permission"}` (or `"question"`), and `{"step":"user_wait","state":"finished"}` once the last open prompt is over. Never the prompt, the answer, a command or a tool's name. A server that does not know the signal answers `404` or `422`; the hooks then send no more of them for that claim, and the heartbeats go on.
+- **How to turn it off.** `STRIDE_LIVE_REPORTING=0`, or a `live_reporting: off` line in `.stride.md`, as for the heartbeat.
+- `docs/HOOK_RESEARCH.md` records what starts and ends a wait and what stays undetected, read in the source of Gemini CLI 0.74.1. Gemini CLI was not installed, so none of it was tried in a running session.
+
 ## [1.63.1] - 2026-12-24
 
 ### Fixed
