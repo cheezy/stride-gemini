@@ -999,9 +999,10 @@ function Invoke-StrideStepClaim {
         }
         # (W3378) And its waiting records, with every worker's output files.
         $waitPair = $TaskId + '.' + $ClaimId
-        foreach ($m in [IO.Directory]::GetFiles($dir, '.user-wait*')) {
+        foreach ($m in @([IO.Directory]::GetFiles($dir, '.user-wait*')) + @([IO.Directory]::GetFiles($dir, '.turn-wait.*'))) {
             $n = [IO.Path]::GetFileName($m)
             if ($n.StartsWith('.user-wait.' + $waitPair + '.', [StringComparison]::Ordinal)) { continue }
+            if ($n.StartsWith('.turn-wait.' + $waitPair + '.', [StringComparison]::Ordinal)) { continue }
             if (@(('.user-wait-on.' + $waitPair), ('.user-wait-lock.' + $waitPair), ('.user-wait-refused.' + $waitPair)) -ccontains $n) { continue }
             Remove-Item -Force -LiteralPath $m -ErrorAction SilentlyContinue
         }
@@ -1441,10 +1442,12 @@ if ($Phase -eq 'heartbeat-send') {
 # The bash twin's stride_user_wait_*, with the same files and the same bytes;
 # the design is described there. `user-wait Notification` runs when Gemini CLI
 # is about to ask the user something and `user-wait-end <event>` on the events
-# that mean the agent went on. Each changes small files under .stride/ and
+# that mean the agent went on; `user-wait-stop AfterAgent` runs when a turn
+# ended (W3409). Each changes small files under .stride/ and
 # starts a `user-wait-sync` child, which posts the difference between the open
-# prompts and what the server was told, under a lock. Only the notification's
-# type and its details' type are read. Never prints: Gemini reads the output.
+# prompts and what the server was told, under a lock. What is
+# read from the input is the bash twin's too: names, types, a flag, a reason and
+# whether a result holds a fixed phrase. Never prints: Gemini reads the output.
 
 # The first line of a plain file, or ''.
 function Read-StrideUserWaitFile {
@@ -1471,6 +1474,29 @@ function Write-StrideUserWaitFile {
     }
 }
 
+# How long a turn must have ended before it counts as a wait, in seconds.
+# STRIDE_TURN_WAIT_SECS can only shorten it, for tests.
+function Get-StrideTurnWaitSecs {
+    if ([string]$env:STRIDE_TURN_WAIT_SECS -cmatch '^([1-9]|1[0-5])\z') { return [int]$env:STRIDE_TURN_WAIT_SECS }
+    return 15
+}
+
+# True when the turn's record counts: it is old enough, the gate has refused
+# nothing since, and no command was left running. The gate deletes its line when
+# it permits, so no line is no refusal.
+function Test-StrideTurnWaitCounts {
+    param([string]$Dir, [string]$Path)
+    $l = Read-StrideUserWaitFile -Path $Path
+    if ($l -cnotmatch '^([1-9][0-9]{0,11}) (.*)\z') { return $false }
+    $at = [long]$Matches[1]
+    $was = [string]$Matches[2]
+    if (([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $at) -lt (Get-StrideTurnWaitSecs)) { return $false }
+    $shell = [IO.Path]::GetFileName($Path) -creplace '^\.user-wait\.(.*)turn\z', '.turn-wait.$1shell'
+    if (Test-Path -LiteralPath (Join-Path $Dir $shell)) { return $false }
+    $gate = Read-StrideUserWaitFile -Path (Join-Path $Dir '.stop-gate-blocks')
+    return ((-not $gate) -or ($gate -ceq $was))
+}
+
 # The agents (main or sub-<id>) with a prompt open under -Prefix. A name with a
 # dot after the prefix is a temp file still being written.
 function Get-StrideUserWaitAgents {
@@ -1480,7 +1506,7 @@ function Get-StrideUserWaitAgents {
         $n = [IO.Path]::GetFileName($f)
         if (-not $n.StartsWith($Prefix, [StringComparison]::Ordinal)) { continue }
         $a = $n.Substring($Prefix.Length)
-        if ($a -ceq 'main' -or $a -cmatch '^sub-[A-Za-z0-9_-]{1,64}\z') { $a }
+        if ($a -ceq 'main' -or $a -ceq 'turn' -or $a -cmatch '^sub-[A-Za-z0-9_-]{1,64}\z') { $a }
     }
 }
 
@@ -1489,6 +1515,10 @@ function Get-StrideUserWaitKind {
     param([string]$Dir, [string]$Prefix)
     $want = ''
     foreach ($a in @(Get-StrideUserWaitAgents -Dir $Dir -Prefix $Prefix)) {
+        if ($a -ceq 'turn') {
+            if (Test-StrideTurnWaitCounts -Dir $Dir -Path (Join-Path $Dir ($Prefix + $a))) { return 'question' }
+            continue
+        }
         $k = Read-StrideUserWaitFile -Path (Join-Path $Dir ($Prefix + $a))
         if ($k -ceq 'question') { return 'question' }
         if ($k -ceq 'permission') { $want = 'permission' }
@@ -1543,7 +1573,10 @@ function Sync-StrideUserWait {
     $on = Join-Path $dir ('.user-wait-on.' + $pair)
     $lock = Join-Path $dir ('.user-wait-lock.' + $pair)
     $refused = Join-Path $dir ('.user-wait-refused.' + $pair)
-    if ($Delay -ceq '1') { Start-Sleep -Seconds 1 }
+    # A little over: a turn's record is dated in whole seconds.
+    if ($Delay -cmatch '^([1-9]|1[0-5])\z') { Start-Sleep -Milliseconds (1000 * [int]$Delay + 100) }
+    # The folder may have become a link meanwhile.
+    if (-not (Test-StrideDirOk)) { return }
     $me = [string]$PID + '.' + [guid]::NewGuid().ToString('N')
     if (-not (Lock-StrideUserWait -Path $lock -Me $me)) { return }
     try {
@@ -1635,27 +1668,87 @@ function Start-StrideUserWaitSync {
         -Name ('user-wait-child.' + [guid]::NewGuid().ToString('N'))
 }
 
-# -Mode start or end, -EventName the event. Only a start reads stdin. Never
+# True when standard input is a SessionEnd that /clear caused.
+function Test-StrideUserWaitCleared {
+    if (-not [Console]::IsInputRedirected) { return $false }
+    $reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), (New-Object System.Text.UTF8Encoding($false)))
+    try { return (($reader.ReadToEnd() | ConvertFrom-Json).reason -ceq 'clear') } catch { return $false }
+}
+
+# True when standard input says that a shell command runs on in the background;
+# see the bash twin. No part of the command or its output is kept.
+function Test-StrideUserWaitLeftRunning {
+    if (-not [Console]::IsInputRedirected) { return $false }
+    $reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), (New-Object System.Text.UTF8Encoding($false)))
+    try {
+        $o = $reader.ReadToEnd() | ConvertFrom-Json
+        if ($o.tool_name -cne 'run_shell_command') { return $false }
+        if ($o.tool_input.is_background -is [bool] -and $o.tool_input.is_background) { return $true }
+        $said = @(foreach ($n in @('llmContent', 'returnDisplay')) {
+                $f = $o.tool_response.PSObject.Properties[$n]
+                if ($null -ne $f -and $f.Value -is [string]) { $f.Value } }) -join "`n"
+        return ($said -cmatch '(\A|\n)(Command is running in background\. PID|Command moved to background \(PID|Background PIDs): ')
+    } catch { return $false }
+}
+
+# True when standard input is the input of an AfterAgent hook. Only the event's
+# name is read, never the prompt or the agent's answer beside it.
+function Test-StrideUserWaitTurnEnded {
+    if (-not [Console]::IsInputRedirected) { return $false }
+    $reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), (New-Object System.Text.UTF8Encoding($false)))
+    $text = $reader.ReadToEnd()
+    try {
+        if ('System.Text.Json.JsonDocument' -as [type]) {
+            $kinds = [System.Text.Json.JsonValueKind]
+            $doc = [System.Text.Json.JsonDocument]::Parse($text)
+            try {
+                if ($doc.RootElement.ValueKind -ne $kinds::Object) { return $false }
+                $name = $null
+                foreach ($q in $doc.RootElement.EnumerateObject()) {
+                    if ($q.Name -ceq 'hook_event_name') { $name = if ($q.Value.ValueKind -eq $kinds::String) { $q.Value.GetString() } else { $null } }
+                }
+                return ($name -ceq 'AfterAgent')
+            } finally { $doc.Dispose() }
+        }
+        $obj = $text | ConvertFrom-Json
+        if ($obj -isnot [System.Management.Automation.PSCustomObject]) { return $false }
+        foreach ($q in $obj.PSObject.Properties) {
+            if ($q.Name -ceq 'hook_event_name') { return ($q.Value -is [string] -and $q.Value -ceq 'AfterAgent') }
+        }
+        return $false
+    } catch { return $false }
+}
+
+# -Mode start, end or stop, -EventName the event. BeforeTool and BeforeAgent
+# read no stdin. Never
 # throws past the dispatch.
 function Invoke-StrideUserWait {
     param([string]$Mode, [string]$EventName)
-    $events = @('BeforeTool', 'AfterTool', 'AfterAgent', 'BeforeAgent', 'SessionEnd')
-    if ($Mode -ceq 'start') { $events = @('Notification') }
+    $events = @('BeforeTool', 'AfterTool', 'BeforeAgent', 'SessionEnd')
+    if ($Mode -ceq 'start') { $events = @('Notification') } elseif ($Mode -ceq 'stop') { $events = @('AfterAgent') }
     if ($events -cnotcontains $EventName) { return }
     $dir = Get-StrideDir
-    if ($Mode -ceq 'end') {
+    $gate = ''
+    $at = 0
+    if ($Mode -ceq 'stop') {
+        # First of all: the gate runs beside this hook and may refuse at any moment.
+        $gate = Read-StrideUserWaitFile -Path (Join-Path $dir '.stop-gate-blocks')
+        $at = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    }
+    if ($Mode -ceq 'end' -and $EventName -cne 'AfterTool') {
         # Nothing open, the usual case: leave before the cache is read.
         if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return }
-        $open = @([IO.Directory]::GetFiles($dir, '.user-wait*') | Where-Object {
-                ([IO.Path]::GetFileName($_)) -cmatch '^\.user-wait(-on)?\.' })
+        $open = @([IO.Directory]::GetFiles($dir, '.*-wait*') | Where-Object {
+                ([IO.Path]::GetFileName($_)) -cmatch '^\.(user-wait(-on)?|turn-wait)\.' })
         if ($open.Count -eq 0) { return }
     }
     $c = Get-StrideStepPair
     if ($null -eq $c) {
         # The claim ended or reporting is off: forget the wait, send nothing.
-        if ($Mode -ceq 'end') {
+        if ($Mode -cne 'start') {
             Remove-StrideUserWaitRecords -Dir $dir -Prefix '.user-wait.'
             Remove-StrideUserWaitRecords -Dir $dir -Prefix '.user-wait-on.'
+            Remove-StrideUserWaitRecords -Dir $dir -Prefix '.turn-wait.'
         }
         return
     }
@@ -1674,13 +1767,33 @@ function Invoke-StrideUserWait {
         Start-StrideUserWaitSync -TaskId $c.TaskId -ClaimId $c.ClaimId -Delay '1'
         return
     }
-    if ($EventName -ceq 'BeforeTool' -and (Test-StrideUserWaitFresh -Path $mine)) { return }
+    $gone = $false
+    $turn = Join-Path $dir ($prefix + 'turn')
+    # A command left running keeps the wait after a turn back. Nothing says when
+    # it ends, so it does until the session or the claim ends.
+    if ($EventName -ceq 'AfterTool' -and (Test-StrideUserWaitLeftRunning)) {
+        [void](Write-StrideUserWaitFile -Path (Join-Path $dir ('.turn-wait.' + $pair + '.shell')) -Text '1')
+    }
+    # /clear ends the session too, and leaves such a command running.
+    if ($EventName -ceq 'SessionEnd' -and -not (Test-StrideUserWaitCleared)) { Remove-StrideUserWaitRecords -Dir $dir -Prefix ('.turn-wait.' + $pair + '.') }
+    if ($Mode -ceq 'end' -and (Test-Path -LiteralPath $turn)) {
+        # Whatever comes after the end of a turn is the agent going on.
+        Remove-Item -Force -LiteralPath $turn -ErrorAction SilentlyContinue
+        $gone = $true
+    }
+    if ($EventName -ceq 'BeforeTool' -and -not $gone -and (Test-StrideUserWaitFresh -Path $mine)) { return }
     # After a completion call the bash twin lets `post` record it first; so here.
     $after = if ($EventName -ceq 'AfterTool') { '1' } else { '0' }
-    $gone = $false
     if (Test-Path -LiteralPath $mine) {
         Remove-Item -Force -LiteralPath $mine -ErrorAction SilentlyContinue
         $gone = $true
+    }
+    # The turn is over and the task is not: only the user can go on. One that
+    # counts already is the same wait and keeps its start.
+    if ($Mode -ceq 'stop' -and -not (Test-Path -LiteralPath (Join-Path $dir ('.user-wait-refused.' + $pair))) -and
+        (Test-StrideUserWaitTurnEnded) -and -not (Test-StrideTurnWaitCounts -Dir $dir -Path $turn) -and
+        (Write-StrideUserWaitFile -Path $turn -Text "$at $gate")) {
+        Start-StrideUserWaitSync -TaskId $c.TaskId -ClaimId $c.ClaimId -Delay ([string](Get-StrideTurnWaitSecs))
     }
     # The record went away, or an earlier end got no answer.
     if ($gone -or ((Test-Path -LiteralPath $on) -and -not (Get-StrideUserWaitKind -Dir $dir -Prefix $prefix))) {
@@ -1688,10 +1801,10 @@ function Invoke-StrideUserWait {
     }
 }
 
-if ($Phase -eq 'user-wait' -or $Phase -eq 'user-wait-end') {
+if ($Phase -eq 'user-wait' -or $Phase -eq 'user-wait-end' -or $Phase -eq 'user-wait-stop') {
     try {
         $uwEvent = if ($args.Count -gt 1) { [string]$args[1] } else { '' }
-        $uwMode = if ($Phase -eq 'user-wait') { 'start' } else { 'end' }
+        $uwMode = if ($Phase -eq 'user-wait') { 'start' } elseif ($Phase -eq 'user-wait-stop') { 'stop' } else { 'end' }
         Invoke-StrideUserWait -Mode $uwMode -EventName $uwEvent | Out-Null
     } catch { }
     exit 0
@@ -4595,6 +4708,7 @@ function Write-CompletedClaim {
     $waitPair = $c.TaskId + '.' + $c.ClaimId
     try {
         Remove-StrideUserWaitRecords -Dir $dir -Prefix ('.user-wait.' + $waitPair + '.')
+        Remove-StrideUserWaitRecords -Dir $dir -Prefix ('.turn-wait.' + $waitPair + '.')
         Remove-Item -Force -LiteralPath (Join-Path $dir ('.user-wait-on.' + $waitPair)) -ErrorAction SilentlyContinue
     } catch { }
 }

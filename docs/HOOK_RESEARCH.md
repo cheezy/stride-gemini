@@ -373,9 +373,9 @@ with the wait window) could not be run. Nothing below is a runtime observation.
 - **A stop hook: yes.** `hooks/hooks.json` registers `AfterAgent` to `hooks/stride-stop-gate.sh`, which refuses
   with a `{"decision":"deny"}` document on stdout (measured above, risk R1). So the porting guide's waiting record
   and terminal state 5 apply here.
-- **A background command that wakes the agent: not recorded.** The custom-agent measurement above found a
-  custom-agent invocation blocks the turn and has no background mode; nothing here describes a shell command that
-  runs in the background and wakes the agent when it exits.
+- **A background command that wakes the agent: no, by default** (read in 0.74.1's source for W3409, see "The end of a
+  turn" below). The custom-agent measurement above found a
+  custom-agent invocation blocks the turn and has no background mode.
 - **The shell tool's time limit: not recorded.** The only timeouts recorded here are hook budgets (the entries'
   timeouts in `hooks/hooks.json`), not the limit on a command the agent runs.
 - **Whether `GEMINI_SESSION_ID` reaches the agent's shell: not recorded.** The claim hook reads the hook payload's
@@ -453,6 +453,7 @@ there, unless they start with `packages/`.
 |---|---|---|
 | `Notification` | `notification_type` is `ToolPermission` and `details.type` is `ask_user` | `question` |
 | `Notification` | `notification_type` is `ToolPermission` and `details.type` is any other text | `permission` |
+| `AfterAgent` | the turn ended 15 seconds ago (W3409, below) | `question` |
 
 `ToolPermission` is the only notification type in 0.74.1. The other detail types are `edit`, `exec`, `mcp`, `info`,
 `exit_plan_mode` and `sandbox_expansion`: each asks for leave to go on. The entry has no matcher, because Gemini
@@ -480,7 +481,8 @@ decides, and the notification covers `ask_user`.
 - **An `AfterTool` end goes out a second later.** The hooks of one event run in parallel. When the call that needed
   permission was the completion, the entry that records the completion runs beside this one, and the server refuses a
   report on a claim that is over. The second lets the record be written, and then nothing is sent.
-- **The hooks that end a wait read no input.** The event name is an argument of each command in `hooks/hooks.json`.
+- **`BeforeTool` and `BeforeAgent` read no input.** The event name is an argument of each command in
+  `hooks/hooks.json`. Since W3409 the others read one thing each, below.
 - **Output.** Gemini waits until a hook's output is closed, not only until it exits, so the background worker is
   started with its standard output and standard error redirected.
 
@@ -496,7 +498,31 @@ decides, and the notification covers `ask_user`.
 - **A tool that throws** has no `AfterTool`; the agent's next event ends the wait.
 - **A second question about one call.** When a command fails in the sandbox, Gemini asks again while a call beside it
   may finish, which ends the wait early.
-- **A question written as plain text.**
+
+### The end of a turn (W3409)
+
+A question written as plain text ends the turn, and only the user can start the agent again, so `AfterAgent` starts a
+wait too, with the kind `question`. Its input holds the prompt and the agent's answer; the hook takes out only whether
+`hook_event_name` is `AfterAgent`. All of this was read in the source of 0.74.1.
+
+- **Once per prompt.** Only the outermost call of `core/client.ts` runs `AfterAgent`, and only with no tool call
+  pending. A subagent (`invoke_agent`) is a tool call that the turn waits for, and runs no `AfterAgent` of its own.
+- **The stop gate.** The two `AfterAgent` hooks run in parallel. A refusal makes Gemini run `BeforeAgent` at once, which
+  ends the pending wait. The hook also notes the gate's counter line first, and 15 seconds later sends nothing when
+  that line has changed.
+- **Esc and errors.** Esc closes the stream before the hook, so a stopped turn starts no wait. An API error that ends
+  the turn does run `AfterAgent`, and shows as waiting.
+- **A shell command in the background** outlives the turn. `AfterTool` of `run_shell_command` notes it when
+  `is_background` is true, or when a line of the result starts with one of the shell tool's own phrases
+  (`tools/shell.ts`): `Command is running in background. PID`, `Command moved to background (PID` (Ctrl+B) or
+  `Background PIDs` (left behind by the shell itself). The last is never written on Windows. A
+  command that prints such a line itself is taken as running too.
+- **Its end has no event.** By default the end of such a command is silent (`backgroundCompletionBehavior`); the other
+  settings only add a text to a later turn, unless the experimental model steering is on, which starts one. So the
+  marker lasts until `SessionEnd`, the completion or the next claim. `/clear` runs `SessionEnd` with the reason `clear`
+  and leaves the command running, so it keeps the marker.
+- **Not seen:** a program left behind with `& disown` or inside another shell, one started before the current claim,
+  and whether the last message asked anything.
 
 **Re-measure** when a Gemini CLI can be run, in a throwaway project with a test board and no real credentials. Record
 `gemini --version`, then:
@@ -508,4 +534,5 @@ decides, and the notification covers `ask_user`.
 4. Ask for two commands in one message, and note whether both notifications come before the first prompt. Then ask
    for two edits, and note whether the second is asked only after the first has run.
 5. Have the agent call `ask_user`; answer one question and dismiss another.
-6. Claim a test task, repeat step 2, and watch the agent's card on `/agents`.
+6. Start a command in the background, move another one with Ctrl+B, let the turn end, and note which events follow.
+7. Claim a test task, repeat step 2, and watch the agent's card on `/agents`.

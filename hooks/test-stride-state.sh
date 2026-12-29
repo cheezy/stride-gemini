@@ -221,6 +221,8 @@ life() {
   agent_step "$1" started
   agent_step "$1" finished
   permission "$1"
+  run "$1" stride-hook "user-wait-end AfterTool" '{"session_id":"s1","tool_name":"run_shell_command","tool_input":{"is_background":true}}'
+  run "$1" stride-hook "user-wait-stop AfterAgent" '{"session_id":"s1","hook_event_name":"AfterAgent"}'
   run "$1" stride-continuous "on command" ""
   run "$1" stride-skip-list "add W7 failed" ""
   run "$1" stride-wait ready ""
@@ -245,6 +247,7 @@ DIR_STATE=".loop-state.json .task-W42.json .outcomes-W42.json
   .stop-gate-blocks .orchestrator_active .continuous-mode .continuous-stop
   .session-skip .agent-step.42.7.explorer._ .step-sent.42.7.claim
   .hook-attempt.42.7.after_doing.1 .user-wait.42.7.main .user-wait-on.42.7 .user-wait-lock.42.7
+  .user-wait.42.7.turn .turn-wait.42.7.shell
   .heartbeat-child.out .heartbeat-child.err .step-child.out .step-child.err"
 
 # plant <file|missing|folder>: a link to a victim of that kind for every state
@@ -358,7 +361,7 @@ for R in $RUNNERS; do
   T="[$R] a .stride folder that is a link stops the hook's writes"
   new_project
   mkdir -p "$ROOT/elsewhere"
-  for f in .loop-state.json .user-wait.42.7.main .user-wait-on.42.7 \
+  for f in .loop-state.json .user-wait.42.7.main .user-wait-on.42.7 .user-wait.42.7.turn .turn-wait.42.7.shell \
     .step-sent.1.1.claim .heartbeat-notice .session-skip .continuous-mode .stop-gate-blocks heartbeat.log \
     .agent-step.42.7.explorer._; do
     echo SENTINEL > "$ROOT/elsewhere/$f"
@@ -376,7 +379,7 @@ for R in $RUNNERS; do
   printf '[{"path":"file.txt","diff":"x"}]' > "$P/.stride-changed-files.json"
   : > "$LOG"
   life "$R"
-  for phase in user-wait-end heartbeat-post; do run "$R" stride-hook "$phase" '{"session_id":"s1","hook_event_name":"SessionEnd"}'; done
+  for phase in "user-wait-end SessionEnd" "user-wait-stop AfterAgent" heartbeat-post; do run "$R" stride-hook "$phase" '{"session_id":"s1","hook_event_name":"SessionEnd"}'; done
   assert_eq "$T: the completion's own commands still run" "42" "$(seen after_doing.id)"
   assert_eq "$T: the folder it points at has the same files with the same text" "" "$(same | diff "$ROOT/names" -)"
   assert_eq "$T: no live report and no diff is sent" "" "$(requests | tr ',' '\n' | grep -E 'activity|changed_files')"
@@ -483,7 +486,7 @@ for R in $RUNNERS; do
   T="[$R] a project with no .stride_auth.md and no .stride folder sends nothing and prints nothing"
   new_project; rm "$P/.stride_auth.md" "$P/.stride.md"
   said=""
-  for phase in heartbeat heartbeat-post agent-step agent-step-post "user-wait Notification" "user-wait-end AfterAgent"; do run "$R" stride-hook "$phase" '{"session_id":"s1"}'; said="$said$RC$OUT$ERR"; done
+  for phase in heartbeat heartbeat-post agent-step agent-step-post "user-wait Notification" "user-wait-stop AfterAgent"; do run "$R" stride-hook "$phase" '{"session_id":"s1"}'; said="$said$RC$OUT$ERR"; done
   for phase in pre post; do run "$R" stride-hook "$phase" '{"session_id":"s1","tool_input":{"command":"ls"}}'; said="$said$RC$OUT$ERR"; done
   assert_eq "$T" "00000000||no" "$said|$(requests)|$([ -e "$P/.stride" ] && echo yes || echo no)"
 

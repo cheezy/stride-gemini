@@ -2765,8 +2765,8 @@ $g15Entries = @($hj.hooks.AfterAgent | ForEach-Object { $_.hooks } )
 Assert-Eq "15n: it points at the stop gate" 1 `
     (@($g15Entries | Where-Object { $_.command -match 'stride-stop-gate\.sh$' })).Count
 # (W3391) The second command is the waiting signal's, which never holds the turn.
-Assert-Eq "15n: both its commands use the extensionPath convention, and the second only ends a wait" '2 True' `
-    "$((@($g15Entries | Where-Object { $_.command -like '${extensionPath}/*' })).Count) $($g15Entries[1].command -clike '*/stride-hook.sh user-wait-end AfterAgent')"
+Assert-Eq "15n: both its commands use the extensionPath convention, and the second never holds the turn" '2 True' `
+    "$((@($g15Entries | Where-Object { $_.command -like '${extensionPath}/*' })).Count) $($g15Entries[1].command -clike '*/stride-hook.sh user-wait-stop AfterAgent')"
 Assert-Eq "15n: it carries no tool matcher" 0 `
     (@($hj.hooks.AfterAgent | Where-Object { $_.PSObject.Properties.Name -contains 'matcher' })).Count
 # Only the .sh is registered: the bash half execs the .ps1 on native Windows,
@@ -6115,7 +6115,7 @@ $g32Reg = @(foreach ($g32P in $g32Hooks.hooks.PSObject.Properties) {
         foreach ($g32G in $g32P.Value) { foreach ($g32H in $g32G.hooks) {
                 if ($g32H.command -match 'stride-hook\.sh (user-wait.*)$') { "$($g32P.Name)=$($Matches[1])" } } } })
 Assert-Eq "32a: the waiting hooks run for these events, each named in its command" (
-    'AfterAgent=user-wait-end AfterAgent|AfterTool=user-wait-end AfterTool|BeforeAgent=user-wait-end BeforeAgent|' +
+    'AfterAgent=user-wait-stop AfterAgent|AfterTool=user-wait-end AfterTool|BeforeAgent=user-wait-end BeforeAgent|' +
     'BeforeTool=user-wait-end BeforeTool|Notification=user-wait Notification|SessionEnd=user-wait-end SessionEnd') (($g32Reg | Sort-Object) -join '|')
 
 function New-G32Project { param([string]$Name) return (New-G28Project "g32$Name" -Claimed) }
@@ -6139,7 +6139,14 @@ function Get-G32Input {
     return ($o | ConvertTo-Json -Compress -Depth 5)
 }
 function Invoke-G32Ask { param([string]$Dir, [string]$What = 'exec', [string]$Type = 'ToolPermission') return (Invoke-G32Raw $Dir 'user-wait Notification' (Get-G32Input 'Notification' $What $Type)) }
-function Invoke-G32End { param([string]$Dir, [string]$Event = 'AfterTool') return (Invoke-G32Raw $Dir "user-wait-end $Event" (Get-G32Input $Event)) }
+# The end of a turn also starts a wait of its own 15 seconds later; its record
+# goes here, so that no later case sees that start. 32m is about it.
+function Invoke-G32End {
+    param([string]$Dir, [string]$Event = 'AfterTool')
+    $r = Invoke-G32Raw $Dir "user-wait-$(if ($Event -ceq 'AfterAgent') { 'stop' } else { 'end' }) $Event" (Get-G32Input $Event)
+    if ($Event -ceq 'AfterAgent') { Remove-Item -Force (Join-Path $Dir '.stride/.user-wait.*.turn') -ErrorAction SilentlyContinue }
+    return $r
+}
 # The user_wait reports received so far, as "started:permission finished".
 function Get-G32Seen {
     return (@(Get-G28Bodies | ForEach-Object { ($_ | ConvertFrom-Json).events } | Where-Object { $_.step -ceq 'user_wait' } | ForEach-Object {
@@ -6409,6 +6416,83 @@ foreach ($g32T in @('', 'not json', '<x/>', '{"notification_type":"ToolPermissio
     Assert-Eq "32l: empty, broken or incomplete hook input starts nothing, and an end needs none: '$g32T'" '0|||0||False' $g32Got
 }
 Assert-Eq "32l: and none of them sends anything" '0' ([string](Get-G28Quiet))
+Reset-G28
+
+# 32m (W3409): a turn that ends while a task is held, with one second in place
+# of 15. Bash 62u says what each case is about.
+$env:STRIDE_TURN_WAIT_SECS = '1'
+function Invoke-G32Turn { param([string]$Dir, [string]$Text = (Get-G32Input 'AfterAgent')) return (Invoke-G32Raw $Dir 'user-wait-stop AfterAgent' $Text) }
+function Wait-G32None { param([string]$Dir) Start-Sleep -Milliseconds 3500; return "$(Get-G32Seen)|$(Get-G32Files $Dir)" }
+$g32Q = 'started:question'
+Reset-G28
+$g32D = New-G32Project 'm1'
+$g32R = Invoke-G32Turn $g32D
+Assert-Eq "32m: gemini_turn_end_starts_question_wait, silently" "0||$g32Q" "$($g32R.Out)|$(Wait-G32 1)"
+Assert-Eq "32m: gemini_turn_end_starts_question_wait: the body" ('{"claim_id":777,"events":[{"step":"user_wait","state":"started","kind":"question"}],' + $g28Client + '}') ([string](Get-G28Last).body)
+Assert-Eq "32m: gemini_turn_end_starts_question_wait: the record holds a time and the gate's line alone" 'True' ([string]([IO.File]::ReadAllText((Join-Path $g32D '.stride/.user-wait.4242.777.turn')) -cmatch '^[0-9]+ \n\z'))
+# Three seconds now: a record written anew would end the wait before it counts.
+Start-Sleep -Seconds 1; $env:STRIDE_TURN_WAIT_SECS = '3'; $null = Invoke-G32Turn $g32D; $env:STRIDE_TURN_WAIT_SECS = '1'
+Assert-Eq "32m: gemini_turn_end_starts_question_wait: a second AfterAgent is the same wait" $g32Q (Wait-G32 1)
+$g32R = Invoke-G32End $g32D 'BeforeAgent'
+Assert-Eq "32m: gemini_next_prompt_ends_turn_wait" "0||$g32Q finished|" "$($g32R.Out)|$(Wait-G32 2)|$(Get-G32Files $g32D)"
+Reset-G28
+$g32D = New-G32Project 'm2'
+$null = Invoke-G32Turn $g32D; $null = Invoke-G32End $g32D 'BeforeTool'
+Assert-Eq "32m: gemini_turn_end_with_running_work_sends_nothing (a call after the turn's end)" '|' (Wait-G32None $g32D)
+$g32Got = foreach ($g32X in @(@($true, 'x'), @($false, 'Command moved to background (PID: 41). Output hidden.'), @($false, "Output: x`nBackground PIDs: 41, 42"), @($false, 'Output: done'))) {
+    $g32D = New-G32Project "m2$([guid]::NewGuid().ToString('N'))"
+    $g32T = @{ tool_name = 'run_shell_command'; tool_input = @{ command = 'x'; is_background = $g32X[0] }; tool_response = @{ llmContent = $g32X[1] } } | ConvertTo-Json -Compress
+    (Invoke-G32Raw $g32D 'user-wait-end AfterTool' $g32T).Out + [int](Test-Path -LiteralPath (Join-Path $g32D '.stride/.turn-wait.4242.777.shell'))
+    if ($g32X[0]) { $g32E = $g32D }
+}
+Assert-Eq "32m: gemini_turn_end_with_running_work_sends_nothing (what counts as left running)" '0|1 0|1 0|1 0|0' ($g32Got -join ' ')
+$null = Invoke-G32Turn $g32E
+Assert-Eq "32m: gemini_turn_end_with_running_work_sends_nothing (a command left in the background)" '|.user-wait.turn' (Wait-G32None $g32E)
+Remove-Item -Force (Join-Path $g32E '.stride/.user-wait*')
+$null = Invoke-G32Raw $g32E 'user-wait-end SessionEnd' '{"reason":"clear"}'
+Assert-Eq "32m: gemini_clear_keeps_the_background_command" 'True' ([string](Test-Path -LiteralPath (Join-Path $g32E '.stride/.turn-wait.4242.777.shell')))
+$null = Invoke-G32End $g32E 'SessionEnd'
+Assert-Eq "32m: gemini_session_end_forgets_the_background_command" 'False' ([string](Test-Path -LiteralPath (Join-Path $g32E '.stride/.turn-wait.4242.777.shell')))
+Reset-G28
+$g32D = New-G32Project 'm3'
+$null = Invoke-G32Turn $g32D
+[IO.File]::WriteAllText((Join-Path $g32D '.stride/.stop-gate-blocks'), "W9001 1`n")
+Assert-Eq "32m: gemini_refused_stop_sends_nothing" '|.user-wait.turn' (Wait-G32None $g32D)
+$null = Invoke-G32Turn $g32D
+Assert-Eq "32m: gemini_refused_stop_sends_nothing: the turn end that passes counts" $g32Q (Wait-G32 1)
+Reset-G28
+$g32D = New-G32Project 'm4'; Remove-Item -Force (Join-Path $g32D '.stride-env-cache')
+# What an ended claim left behind goes too.
+foreach ($g32X in '.user-wait.4242.777.turn', '.turn-wait.4242.777.shell') { [IO.File]::WriteAllText((Join-Path $g32D ".stride/$g32X"), "1 `n") }
+$g32R = Invoke-G32Turn $g32D
+Assert-Eq "32m: gemini_turn_end_without_claim_sends_nothing" '0|||False' "$($g32R.Out)|$(Wait-G32None $g32D)$(Test-Path -LiteralPath (Join-Path $g32D '.stride/.turn-wait.4242.777.shell'))"
+$g32D = New-G32Project 'm5'; [IO.File]::WriteAllText((Join-Path $g32D '.stride.md'), "live_reporting: off`n")
+$g32E = New-G32Project 'm6'; [IO.File]::WriteAllText((Join-Path $g32E '.stride/.user-wait-refused.4242.777'), "1`n")
+$null = Invoke-G32Turn $g32D; $null = Invoke-G32Turn $g32E
+Assert-Eq "32m: gemini_turn_end_when_off_or_refused_sends_nothing" '| |.user-wait-refused' "$(Wait-G32None $g32D) $(Wait-G32None $g32E)"
+$g32D = New-G32Project 'm7'
+$null = Invoke-G32Turn $g32D; $null = Invoke-G32Ask $g32D 'ask_user'
+Assert-Eq "32m: gemini_turn_wait_and_prompt_are_one_wait" "$g32Q|.user-wait-on .user-wait.main .user-wait.turn" "$(Wait-G32 1)|$(Get-G32Files $g32D)"
+$null = Invoke-G32End $g32D 'BeforeAgent'
+Assert-Eq "32m: gemini_turn_wait_and_prompt_are_one_wait: and one end" "$g32Q finished|" "$(Wait-G32 2)|$(Get-G32Files $g32D)"
+Reset-G28
+$g32D = New-G32Project 'm8'
+$g32Got = foreach ($g32T in @('', 'not json', '[1]', '{}', '{"hook_event_name":7}', '{"hook_event_name":"AfterAgent\n"}', '{"hook_event_name":"BeforeAgent"}')) { (Invoke-G32Turn $g32D $g32T).Out }
+Assert-Eq "32m: gemini_malformed_turn_end_input_sends_nothing" '0|0|0|0|0|0|0||' "$($g32Got -join '')$(Wait-G32None $g32D)"
+$g32D = New-G32Project 'm9'
+$null = Invoke-G32Turn $g32D; $null = Invoke-G32Raw $g32D 'post' $g32In
+Assert-Eq "32m: gemini_claim_end_clears_pending_turn_wait" '|' (Wait-G32None $g32D)
+$g32D = New-G32Project 'm10'
+$env:STRIDE_TURN_WAIT_SECS = '3'
+$null = Invoke-G32Turn $g32D
+Start-Sleep -Milliseconds 1500  # The worker sleeps by now.
+Rename-Item -LiteralPath (Join-Path $g32D '.stride') 'other'
+$null = New-Item -ItemType SymbolicLink -Path (Join-Path $g32D '.stride') -Target (Join-Path $g32D 'other')
+# A worker that went on there would take this lock over after 5 seconds.
+[IO.File]::WriteAllText((Join-Path $g32D 'other/.user-wait-lock.4242.777'), "dead.1`n")
+Reset-G28; Start-Sleep -Seconds 10
+Assert-Eq "32m: a folder that became a link while the start waited is not used" 'True|' "$(Test-Path -LiteralPath (Join-Path $g32D 'other/.user-wait-lock.4242.777'))|$(Get-G32Seen)"
+Remove-Item Env:STRIDE_TURN_WAIT_SECS
 Reset-G28
 
 Stop-Job $g28Job -ErrorAction SilentlyContinue

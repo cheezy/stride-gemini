@@ -23,6 +23,17 @@ The audit also found **zero** GitHub releases without a matching tag, so the rec
 
 ## [Unreleased]
 
+### Added
+
+- **A turn that ends while the agent holds a task shows Waiting for you** (W3409, a port of stride W3405). A question written as plain text started no wait, since only a permission prompt and `ask_user` did. Now `AfterAgent` starts one too, with `{"step":"user_wait","state":"started","kind":"question"}`, 15 seconds after the turn ended, whatever the agent's last message says; the hook never reads that message. Your next prompt, the next tool call and the end of the session end it, and with an open prompt it is one wait.
+- **What sends nothing.** A turn end that the stop gate refuses, an agent that goes on within the 15 seconds, and a turn that ends while a shell command still runs in the background. Gemini names no such command to `AfterAgent`, so `AfterTool` notes it: one started with `is_background`, one that you moved with Ctrl+B, and one whose shell left processes behind. A subagent holds the turn open, so it needs no rule.
+- **What Gemini cannot tell** is in the README's "The waiting signal" and in `docs/HOOK_RESEARCH.md`: an agent that ends with a report shows as waiting too, and nothing says when a background command ends, so it hides the wait until the session closes, the task completes or the next claim. Gemini CLI was not installed, so none of this was tried in a running session.
+
+### Changed
+
+- `AfterAgent` runs `stride-hook.sh user-wait-stop` in place of `user-wait-end`. `AfterTool` reads the claim and its input on every run now.
+- No report is sent while `.stride` is a link, also not one that was already waiting to go out.
+
 ## [1.65.0] - 2026-12-28
 
 **To update from 1.64.0:** run `gemini extensions update stride-gemini`, then start a new Gemini CLI session.

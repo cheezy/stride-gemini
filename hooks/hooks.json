@@ -17,9 +17,9 @@
           {
             "name": "stride-user-wait-after-agent",
             "type": "command",
-            "command": "${extensionPath}/hooks/stride-hook.sh user-wait-end AfterAgent",
+            "command": "${extensionPath}/hooks/stride-hook.sh user-wait-stop AfterAgent",
             "timeout": 5000,
-            "description": "Waiting signal (port of stride W3378): ends a wait still open when the turn ends. Never reads stdin or holds the turn, prints nothing, always exits 0"
+            "description": "Waiting signal (port of stride W3378): ends a wait still open when the turn ends, and 15 seconds later reports that the agent waits for the user, unless the stop gate refused or the agent went on (port of stride W3405). Reads only the event's name; never holds the turn, prints nothing, always exits 0"
           }
         ]
       }
@@ -64,7 +64,7 @@
             "type": "command",
             "command": "${extensionPath}/hooks/stride-hook.sh user-wait-end AfterTool",
             "timeout": 5000,
-            "description": "Waiting signal (port of stride W3378): ends an open wait when a tool finishes, as Gemini runs no call before every prompt is answered. Never reads stdin, prints nothing, always exits 0"
+            "description": "Waiting signal (port of stride W3378): ends an open wait when a tool finishes, as Gemini runs no call before every prompt is answered, and notes a shell command that was left running in the background. Of its input only that answer leaves jq. Prints nothing, always exits 0"
           }
         ]
       }
@@ -134,7 +134,7 @@
             "type": "command",
             "command": "${extensionPath}/hooks/stride-hook.sh user-wait-end BeforeTool",
             "timeout": 5000,
-            "description": "Waiting signal (port of stride W3378): ends an open wait at the next tool call, once it is 1 to 2 seconds old. Never reads stdin, prints nothing, always exits 0"
+            "description": "Waiting signal (port of stride W3378): ends an open wait at the next tool call, once it is 1 to 2 seconds old, and the wait after a turn at once. Never reads stdin, prints nothing, always exits 0"
           }
         ]
       }
@@ -160,7 +160,7 @@
             "type": "command",
             "command": "${extensionPath}/hooks/stride-hook.sh user-wait-end SessionEnd",
             "timeout": 5000,
-            "description": "Waiting signal (port of stride W3378): ends an open wait when the session ends. Never reads stdin, prints nothing, always exits 0"
+            "description": "Waiting signal (port of stride W3378): ends an open wait when the session ends, and forgets a background command unless /clear ended it. Reads only the reason. Prints nothing, always exits 0"
           }
         ]
       }

@@ -3977,7 +3977,7 @@ G19STUB
   assert_eq "19n: it points at the stop gate" "1" \
     "$(jq -r '[.hooks.AfterAgent[].hooks[] | select(.command | test("stride-stop-gate\\.sh$"))] | length' "$G19_HJ" 2>/dev/null)"
   # (W3391) The second command is the waiting signal's, which never holds the turn.
-  assert_eq "19n: both its commands use the extensionPath convention, and the second only ends a wait" "2 stride-hook.sh user-wait-end AfterAgent" \
+  assert_eq "19n: both its commands use the extensionPath convention, and the second never holds the turn" "2 stride-hook.sh user-wait-stop AfterAgent" \
     "$(jq -r '[.hooks.AfterAgent[].hooks[]] | "\(map(select(.command | startswith("${extensionPath}/"))) | length) \(.[1].command | sub("^.*/"; ""))"' "$G19_HJ" 2>/dev/null)"
   # AfterAgent is not a tool event; the file's two existing matchers are
   # tool-name regexes, and a matcher here would be meaningless or drop the entry.
@@ -10234,8 +10234,9 @@ G55PY
   G55_REF="$SCRIPT_DIR/../../stride/hooks/stride-hook.sh"
   if [ -f "$G55_REF" ]; then
     g55_block() { awk '/^STRIDE_HEARTBEAT_INTERVAL=60$/{f=1} f{print} f && /^  stride_heartbeat_main$/{m=1} m && /^fi$/{exit}' "$1"; }
-    G55_MINE=$(g55_block "$HOOK_SCRIPT")
-    G55_THEIRS=$(g55_block "$G55_REF" | sed \
+    # Code only. The .turn-wait records are this port's own (W3409).
+    G55_MINE=$(g55_block "$HOOK_SCRIPT" | grep -v '^ *#' | sed -e 's# "$_dir"/\.turn-wait\.\*;#;#' -e 's# | "$_dir/\.turn-wait\.$1\.$2\."\*)#)#')
+    G55_THEIRS=$(g55_block "$G55_REF" | grep -v '^ *#' | sed \
       -e 's#^\# The plugin version from \.claude-plugin/plugin\.json beside this script, or$#\# The plugin version from gemini-extension.json at the extension root (one level above hooks/), or#' \
       -e 's#_dir/\.\./\.claude-plugin/plugin\.json#_dir/../gemini-extension.json#' \
       -e 's#\\"plugin\\":\\"stride\\"#\\"plugin\\":\\"stride-gemini\\"#' \
@@ -10246,7 +10247,7 @@ G55PY
       -e 's#the hash the stdin-reading Bash path left#the hash the stdin-reading shell-tool path left#')
     # (W3264) Since stride W3261 the block also carries the session signal; the
     # four rules above are this port's session-id source, GEMINI_SESSION_ID first.
-    assert_eq "55m: the heartbeat block is stride's, but for the manifest path, plugin name and session-id source" \
+    assert_eq "55m: the heartbeat block is stride's, but for the manifest path, plugin name, session-id source and the turn's own records" \
       "same" "$([ -n "$G55_MINE" ] && [ "$G55_MINE" = "$G55_THEIRS" ] && echo same || echo differs)"
     g55_reset; rm -f "$G55_P/.stride/.heartbeat-last"
     (CLAUDE_PROJECT_DIR="$G55_P" bash "$G55_REF" heartbeat < /dev/null > /dev/null 2>&1); g55_wait 1 > /dev/null
@@ -11307,6 +11308,7 @@ G57FLOW
       set -- g57-ref
       # Its definitions up to the phase dispatch.
       eval "$(awk '/^if \[ "\$PHASE" = "heartbeat-post" \]/{exit} {print}' "$G57_REF")" > /dev/null 2>&1
+      eval "$(grep '^STRIDE_JQ_WORD_CUT=' "$G57_REF")"
       PROJECT_DIR="$G57_D"; STRIDE_MD="$G57_D/.stride.md"; ENV_CACHE="$G57_D/.stride-env-cache"
       STRIDE_STEP_REASON_CODES='["decision_matrix_skip","ran_inline","hook_body_empty","subsumed_by_task_spec","folded_into_prior_step","matrix_deviation"]'
       stride_step_post_claim 4242 777
@@ -12474,7 +12476,14 @@ else
   g62_ask() { g62_raw "$1" user-wait Notification "$(g62_in Notification "${2:-exec}")" "${3:-}"; }
   g62_question() { g62_ask "$1" ask_user; }
   # g62_end <project> [event] [script]
-  g62_end() { g62_raw "$1" user-wait-end "${2:-AfterTool}" "$(g62_in "${2:-AfterTool}" "" "" run_shell_command)" "${3:-}"; }
+  # The end of a turn also starts a wait of its own 15 seconds later; its record
+  # goes here, so that no later case sees that start. 62u is about it.
+  g62_end() {
+    local _p=user-wait-end
+    [ "${2:-}" != AfterAgent ] || _p=user-wait-stop
+    g62_raw "$1" "$_p" "${2:-AfterTool}" "$(g62_in "${2:-AfterTool}" "" "" run_shell_command)" "${3:-}"
+    [ "$_p" = user-wait-end ] || rm -f "$1/.stride"/.user-wait.*.turn
+  }
   # g62_post <project> <claim|4242/complete> <method> <reply> -- the shell tool's post phase.
   g62_post() {
     jq -nc --arg c "curl -sS -X $3 $G55_API/api/tasks/$2 -d @p.json | tee r.json" --arg r "$4" \
@@ -12496,7 +12505,7 @@ else
 
   # --- 62a: the registration ---
   assert_eq "62a: the waiting hooks run for these events, each named in its command" \
-    "AfterAgent=user-wait-end AfterAgent|AfterTool=user-wait-end AfterTool|BeforeAgent=user-wait-end BeforeAgent|BeforeTool=user-wait-end BeforeTool|Notification=user-wait Notification|SessionEnd=user-wait-end SessionEnd" \
+    "AfterAgent=user-wait-stop AfterAgent|AfterTool=user-wait-end AfterTool|BeforeAgent=user-wait-end BeforeAgent|BeforeTool=user-wait-end BeforeTool|Notification=user-wait Notification|SessionEnd=user-wait-end SessionEnd" \
     "$(jq -r '[.hooks | to_entries[] | .key as $e | .value[].hooks[] | select(.command | test("user-wait")) | $e + "=" + (.command | sub("^.*/hooks/stride-hook\\.sh "; ""))] | sort | join("|")' "$G62_HOOKS")"
   assert_eq "62a: only the two tool events have a matcher, and it is every tool" "AfterTool .*;BeforeTool .*" \
     "$(jq -r '[.hooks | to_entries[] | .key as $e | .value[] | select([.hooks[].command | test("user-wait")] | any) | select(has("matcher")) | $e + " " + .matcher] | sort | join(";")' "$G62_HOOKS")"
@@ -12506,10 +12515,10 @@ else
   # Any other exit can deny the tool call, so on native Windows the two phases
   # must leave before the first exit 2 of the delegation block. It cannot run here.
   assert_eq "62a: the Windows delegation answers the waiting phases before its first exit 2" "yes" \
-    "$(awk '/^if \[ "\$_delegate_to_ps1" = "true" \]; then/ { d = 1 } d && /user-wait \| user-wait-end\)/ && !w { w = NR } d && /^ *exit 2/ && !e { e = NR } END { print (w && e && w < e) ? "yes" : "no" }' "$HOOK_SCRIPT")"
+    "$(awk '/^if \[ "\$_delegate_to_ps1" = "true" \]; then/ { d = 1 } d && /user-wait \| user-wait-end \| user-wait-stop\)/ && !w { w = NR } d && /^ *exit 2/ && !e { e = NR } END { print (w && e && w < e) ? "yes" : "no" }' "$HOOK_SCRIPT")"
   assert_eq "62a: and hands on the event, silently, with exit 0" \
     'powershell.exe -ExecutionPolicy Bypass -File "$PS1_SCRIPT" "$PHASE" "${2:-}" > /dev/null 2>&1|exit 0' \
-    "$(sed -n '/^    user-wait | user-wait-end)$/,/;;/p' "$HOOK_SCRIPT" | sed -n 's/^ *&& \(powershell\.exe\)/\1/p; s/^ *\(exit [0-9]*\)$/\1/p' | tr '\n' '|' | sed 's/|$//')"
+    "$(sed -n '/^    user-wait | user-wait-end | user-wait-stop)$/,/;;/p' "$HOOK_SCRIPT" | sed -n 's/^ *&& \(powershell\.exe\)/\1/p; s/^ *\(exit [0-9]*\)$/\1/p' | tr '\n' '|' | sed 's/|$//')"
 
   # --- 62b (matrix rows 0 and 1): a prompt and its answer ---
   g55_reset; G62_D=$(g62_proj b1); g62_ask "$G62_D"
@@ -12755,13 +12764,123 @@ else
   assert_eq "62m: every waiting hook prints valid JSON or nothing on standard output" "|6" \
     "$G62_BAD|$(printf '%s\n' $G62_RAN | sort -u | wc -l | tr -d ' ')"
   g55_reset; g62_event "$G62_D" Notification "$(g62_in Notification ask_user)"; g62_settle 1 > /dev/null
-  g62_event "$G62_D" AfterAgent "$(g62_in AfterAgent)"
+  g62_event "$G62_D" AfterAgent "$(g62_in AfterAgent)"; rm -f "$G62_D/.stride"/.user-wait.*.turn
   assert_eq "62m: the end of the turn is reported by the hook after the agent" "started:question finished|" "$(g62_settle 2)|$G62_BAD"
+
+  # --- 62u (W3409): a turn that ends while a task is held ---
+  # One second in place of 15.
+  G62_ENV="STRIDE_TURN_WAIT_SECS=1"; G62_Q="started:question"
+  g62_turn() { g62_raw "$1" user-wait-stop AfterAgent "${2-$(g62_in AfterAgent)}"; }
+  # What a wait that must not start leaves, after more than its delay.
+  g62_none() { sleep 2.4; printf '%s|%s' "$(g62_seen)" "$(g62_files "$1")"; }
+
+  g55_reset; G62_D=$(g62_proj u1); g62_turn "$G62_D"
+  assert_eq "62u: gemini_turn_end_starts_question_wait: silent, and nothing at once" "0||" "$(g62_silent)|$(g62_seen)"
+  assert_eq "62u: gemini_turn_end_starts_question_wait" "$G62_Q" "$(g62_settle 1)"
+  _g62_r=$(g55_last .body); _g62_rec=$(cat "$G62_D/.stride/.user-wait.4242.777.turn")
+  g62_turn "$G62_D"
+  assert_eq "62u: gemini_turn_end_starts_question_wait: a second AfterAgent is the same wait" "$G62_Q" "$(g62_settle 1)"
+  g62_end "$G62_D" BeforeAgent
+  assert_eq "62u: gemini_next_prompt_ends_turn_wait" "0| $G62_Q finished|" "$(g62_silent) $(g62_settle 2)|$(g62_files "$G62_D")"
+  _g62_tail=${_g62_r#*\}]}
+  assert_eq "62u: gemini_turn_end_starts_question_wait: the bodies hold step, state and kind alone" \
+    '{"claim_id":777,"events":[{"step":"user_wait","state":"started","kind":"question"}]'"$_g62_tail"'|{"claim_id":777,"events":[{"step":"user_wait","state":"finished"}]'"$_g62_tail" \
+    "$_g62_r|$(g55_last .body)"
+  assert_eq "62u: gemini_turn_end_starts_question_wait: the record holds a time and the gate's line alone" "yes none" \
+    "$([[ "$_g62_rec" =~ ^[0-9]+\ $ ]] && echo yes || echo no) $(grep -rlE 'G62[A-Z]+SENTINEL' "$G55_LOG" "$G62_D/.stride" 2>/dev/null || echo none)"
+  for _g62_e in BeforeTool AfterTool SessionEnd; do
+    g55_reset; G62_D=$(g62_proj "u2$_g62_e"); g62_turn "$G62_D"; g62_settle 1 > /dev/null; g62_end "$G62_D" "$_g62_e"
+    assert_eq "62u: gemini_next_prompt_ends_turn_wait: so does $_g62_e" "$G62_Q finished|" "$(g62_settle 2)|$(g62_files "$G62_D")"
+  done
+
+  # A subagent's calls run the tool hooks inside the turn; no AfterAgent does.
+  g55_reset; G62_D=$(g62_proj u3); g62_end "$G62_D" BeforeTool; g62_end "$G62_D"; g62_end "$G62_D" BeforeTool
+  assert_eq "62u: gemini_turn_end_with_running_work_sends_nothing (a subagent at work, no turn end)" "|" "$(g62_none "$G62_D")"
+  g62_turn "$G62_D"; g62_end "$G62_D" BeforeTool
+  assert_eq "62u: gemini_turn_end_with_running_work_sends_nothing (a call after the turn's end)" "|" "$(g62_none "$G62_D")"
+
+  # g62_left <project> <is_background> <the tool's result> [tool]
+  g62_left() {
+    g62_raw "$1" user-wait-end AfterTool "$(jq -nc --argjson b "$2" --arg r "$3" --arg t "${4:-run_shell_command}" \
+      '{hook_event_name: "AfterTool", tool_name: $t, tool_input: {command: "G62COMMANDSENTINEL", is_background: $b}, tool_response: {llmContent: $r}}')"
+  }
+  _g62_r=""
+  for _g62_x in 'true|x' 'false|Command moved to background (PID: 41). Output hidden.' 'false|Command is running in background. PID: 41. Initial output:' $'false|<untrusted_context>\nCommand moved to background (PID: 41).\n</untrusted_context>' $'false|Output: x\nBackground PIDs: 41, 42'; do
+    G62_D=$(g62_proj "u14$(date +%s)$RANDOM"); g62_left "$G62_D" "${_g62_x%%|*}" "${_g62_x#*|}"; g62_turn "$G62_D"; _g62_r="$_g62_r$(g62_silent)$(g62_none "$G62_D") "
+  done
+  assert_eq "62u: gemini_turn_end_with_running_work_sends_nothing (a command left in the background)" \
+    "0||.user-wait.turn 0||.user-wait.turn 0||.user-wait.turn 0||.user-wait.turn 0||.user-wait.turn " "$_g62_r"
+  assert_eq "62u: gemini_turn_end_with_running_work_sends_nothing: the marker is empty of text" "1" "$(cat "$G62_D/.stride/.turn-wait.4242.777.shell")"
+  # The marker alone, as after a session that was closed in the middle of a turn.
+  rm -f "$G62_D/.stride"/.user-wait*; g62_raw "$G62_D" user-wait-end SessionEnd '{"hook_event_name":"SessionEnd","reason":"clear"}'
+  assert_eq "62u: gemini_clear_keeps_the_background_command" "1" "$(cd "$G62_D/.stride" && ls -a | grep -c '^\.turn-wait')"
+  g62_end "$G62_D" SessionEnd
+  assert_eq "62u: gemini_session_end_forgets_the_background_command" "0" "$(cd "$G62_D/.stride" && ls -a | grep -c '^\.turn-wait')"
+  g55_reset; G62_D=$(g62_proj u15); g62_left "$G62_D" false "Output: the Background PIDs: 4 of a text"; g62_left "$G62_D" true x read_file; g62_turn "$G62_D"
+  assert_eq "62u: gemini_finished_command_is_no_running_work" "$G62_Q" "$(g62_settle 1)"
+  g55_reset
+
+  # Ctrl+B with a shortened result: only the text for the screen still says it.
+  G62_D=$(g62_proj u18); g62_raw "$G62_D" user-wait-end AfterTool '{"tool_name":"run_shell_command","tool_input":{},"tool_response":{"llmContent":"a summary","returnDisplay":"Command moved to background (PID: 41). Output hidden."}}'
+  assert_eq "62u: gemini_turn_end_with_running_work_sends_nothing (told by the screen's text)" "1" "$(cat "$G62_D/.stride/.turn-wait.4242.777.shell")"
+  # .stride is replaced by a link while the start waits.
+  g55_reset; G62_D=$(g62_proj u19); G62_ENV="STRIDE_TURN_WAIT_SECS=2"; g62_turn "$G62_D"; G62_ENV="STRIDE_TURN_WAIT_SECS=1"
+  mv "$G62_D/.stride" "$G62_D/other"; ln -s "$G62_D/other" "$G62_D/.stride"
+  # A worker that went on there would take this lock over after 5 seconds.
+  printf 'dead.1\n' > "$G62_D/other/.user-wait-lock.4242.777"; sleep 8.5
+  assert_eq "62u: a folder that became a link while the start waited is not used" "|.user-wait-lock .user-wait.turn" "$(g62_seen)|$(g62_files "$G62_D")"
+  # A refusal starts the next turn at once with BeforeAgent, which is enough
+  # even when the gate counted before this hook read its line.
+  g55_reset; G62_D=$(g62_proj u20); printf 'W9001 1\n' > "$G62_D/.stride/.stop-gate-blocks"; g62_turn "$G62_D"; g62_end "$G62_D" BeforeAgent
+  assert_eq "62u: gemini_refused_stop_sends_nothing (the gate was first)" "|" "$(g62_none "$G62_D")"
+
+  # The gate's refusal as it leaves it, and the agent that goes on.
+  G62_D=$(g62_proj u4); g62_turn "$G62_D"; printf 'W9001 1\n' > "$G62_D/.stride/.stop-gate-blocks"
+  assert_eq "62u: gemini_refused_stop_sends_nothing" "|.user-wait.turn" "$(g62_none "$G62_D")"
+  g62_turn "$G62_D"
+  assert_eq "62u: gemini_refused_stop_sends_nothing: the turn end that passes counts" "$G62_Q" "$(g62_settle 1)"
+
+  g55_reset; G62_D=$(g62_proj u5); rm -f "$G62_D/.stride-env-cache"; g62_turn "$G62_D"
+  assert_eq "62u: gemini_turn_end_without_claim_sends_nothing" "0||" "$(g62_silent)$(g62_none "$G62_D")"
+  G62_D=$(g62_proj u6); G62_ENV="STRIDE_TURN_WAIT_SECS=1 STRIDE_LIVE_REPORTING=0"; g62_turn "$G62_D"; _g62_r=$(g62_none "$G62_D"); G62_ENV="STRIDE_TURN_WAIT_SECS=1"
+  G62_D=$(g62_proj u7); printf 'live_reporting: off\n' > "$G62_D/.stride.md"; g62_turn "$G62_D"; _g62_r="$_g62_r $(g62_none "$G62_D")"
+  G62_D=$(g62_proj u8); printf '1\n' > "$G62_D/.stride/.user-wait-refused.4242.777"; g62_turn "$G62_D"
+  assert_eq "62u: gemini_turn_end_when_off_or_refused_sends_nothing (environment, .stride.md, refused before)" \
+    "| | |.user-wait-refused" "$_g62_r $(g62_none "$G62_D")"
+  G62_D=$(g62_proj u9); echo 422 > "$G55_ACT.status"; g62_turn "$G62_D"; g62_settle 1 > /dev/null; g62_turn "$G62_D"
+  assert_eq "62u: gemini_turn_end_when_off_or_refused_sends_nothing: a refused start is the last" "$G62_Q|.user-wait-refused" "$(g62_none "$G62_D")"
+
+  # A prompt of a call beside the turn's end: the two records are one wait.
+  g55_reset; G62_D=$(g62_proj u10); g62_turn "$G62_D"; g62_question "$G62_D"
+  assert_eq "62u: gemini_turn_wait_and_prompt_are_one_wait" "$G62_Q|.user-wait-on .user-wait.main .user-wait.turn" "$(sleep 1; g62_settle 1)|$(g62_files "$G62_D")"
+  g62_end "$G62_D" BeforeAgent
+  assert_eq "62u: gemini_turn_wait_and_prompt_are_one_wait: and one end" "$G62_Q finished|" "$(g62_settle 2)|$(g62_files "$G62_D")"
+
+  g55_reset; G62_D=$(g62_proj u11); _g62_r=""
+  for _g62_i in '' 'not json' '[1]' '7' '{}' '{"hook_event_name":7}' '{"hook_event_name":"AfterAgent\n"}' '{"hook_event_name":"BeforeAgent"}' '{"hook_event_name":"AfterA'; do
+    g62_turn "$G62_D" "$_g62_i"; _g62_r="$_g62_r$(g62_silent)"
+  done
+  g62_raw "$G62_D" user-wait-stop BeforeAgent "$(g62_in AfterAgent)"; _g62_r="$_g62_r$(g62_silent)"
+  assert_eq "62u: gemini_malformed_turn_end_input_sends_nothing" "0|0|0|0|0|0|0|0|0|0||" "$_g62_r$(g62_none "$G62_D")"
+
+  G62_D=$(g62_proj u12); g62_turn "$G62_D"
+  g62_post "$G62_D" 4242/complete PATCH '{"data":{"id":4242,"identifier":"W9001","needs_review":true},"hooks":[]}'; _g62_r="$(g62_none "$G62_D")"
+  G62_D=$(g62_proj u16); g62_left "$G62_D" true x; g62_post "$G62_D" 4242/complete PATCH '{"data":{"id":4242,"identifier":"W9001","needs_review":true},"hooks":[]}'
+  _g62_r="$_g62_r $(cd "$G62_D/.stride" && ls -a | grep -c '^\.turn-wait')"
+  G62_D=$(g62_proj u17); g62_left "$G62_D" true x; g62_turn "$G62_D"; g62_claim "$G62_D" 778
+  _g62_r="$_g62_r $(cd "$G62_D/.stride" && ls -a | grep -c '^\.turn-wait\|^\.user-wait\.')"
+  # A release is a call of the agent, and the 409 that follows is noted.
+  G62_D=$(g62_proj u13); g62_turn "$G62_D"; printf '4242:777\n' > "$G62_D/.stride/.heartbeat-stopped"; g62_turn "$G62_D"
+  assert_eq "62u: gemini_claim_end_clears_pending_turn_wait (completed, completed and claimed with a command running, released)" "| 0 0 |" "$_g62_r $(g62_none "$G62_D")"
+  assert_eq "62u: gemini_turn_wait_is_fifteen_seconds, and the tests can only shorten it" "15 15 15 15 1 15" \
+    "$(eval "$(awk '$0 == "stride_turn_wait_secs() {" {on=1} on {print} on && /^}$/ {exit}' "$HOOK_SCRIPT")"
+       for _g62_x in '' 0 16 x 1 15; do STRIDE_TURN_WAIT_SECS="$_g62_x" stride_turn_wait_secs; printf ' '; done | sed 's/ $//')"
+  G62_ENV=""
 
   # --- 62n: the shared functions, the PowerShell half and the docs ---
   G62_REF="$SCRIPT_DIR/../../stride/hooks/stride-hook.sh"
   if [ -f "$G62_REF" ] && grep -q '^stride_user_wait_sync() {' "$G62_REF"; then
-    for _g62_fn in stride_user_wait_read stride_user_wait_kind stride_user_wait_lock stride_user_wait_sync; do
+    for _g62_fn in stride_turn_wait_secs stride_user_wait_read stride_user_wait_kind stride_user_wait_lock stride_user_wait_sync; do
       _g62_a=$(awk -v f="$_g62_fn() {" '$0 == f {on=1} on {print} on && /^}$/ {exit}' "$HOOK_SCRIPT")
       _g62_b=$(awk -v f="$_g62_fn() {" '$0 == f {on=1} on {print} on && /^}$/ {exit}' "$G62_REF")
       assert_eq "62n: $_g62_fn is stride's, byte for byte" "same" \
@@ -12797,8 +12916,9 @@ else
   mkdir -p "$G62_DIR/bk/hooks"; cp "$G62_ROOT/gemini-extension.json" "$G62_DIR/bk/"
   sed 's/^  local _d="\$PROJECT_DIR\/\.stride" _ev="\${2:-}" _f.*$/  local _d="$PROJECT_DIR\/.stride" _ev="$NO_SUCH_VARIABLE"/' "$HOOK_SCRIPT" > "$G62_DIR/bk/hooks/stride-hook.sh"
   G62_D=$(g62_proj o); g62_ask "$G62_D" exec "$G62_DIR/bk/hooks/stride-hook.sh"; _g62_r=$(g62_silent)
+  g62_end "$G62_D" AfterAgent "$G62_DIR/bk/hooks/stride-hook.sh"; _g62_r="$_g62_r$(g62_silent)"
   g62_end "$G62_D" BeforeTool "$G62_DIR/bk/hooks/stride-hook.sh"
-  assert_eq "62o: an error inside the waiting code still prints nothing and exits 0" "changed|0|/0|" \
+  assert_eq "62o: an error inside the waiting code still prints nothing and exits 0" "changed|0|0|/0|" \
     "$(cmp -s "$G62_DIR/bk/hooks/stride-hook.sh" "$HOOK_SCRIPT" && echo same || echo changed)|$_g62_r/$(g62_silent)"
 
   g55_reset

@@ -416,7 +416,8 @@ The hooks also report how your `## after_doing` and `## before_review` sections 
 While you hold a claim, the hooks tell Stride when Gemini stops to ask you something and when it goes on, so the agent's card on `/agents` shows **Waiting for you** (W3391, a port of stride W3378).
 
 - **When it starts.** When Gemini is about to show a permission prompt or an `ask_user` question (the `Notification` hook, type `ToolPermission`). A question is reported as the kind `question`, anything else as `permission`. The report goes out a second later, so a prompt that is over within that second is not shown.
-- **When it ends.** When the agent goes on: when a tool finishes (`AfterTool`), at its next tool call (`BeforeTool`), when the turn ends (`AfterAgent`), at your next prompt (`BeforeAgent`) or at the end of the session (`SessionEnd`). With several prompts open the wait ends once, after the last answer, because Gemini runs none of those calls before every prompt is answered. A heartbeat never ends it.
+- **When the turn ends** while a task is claimed (`AfterAgent`), as the kind `question` too, whatever the agent's last message says, because only you can start it again (W3409). It starts 15 seconds later. If the stop gate refused or the agent goes on in that time, nothing is sent. Nor is anything sent while a shell command still runs in the background, such as a development server.
+- **When it ends.** When the agent goes on: when a tool finishes (`AfterTool`), at its next tool call (`BeforeTool`), when the turn ends (`AfterAgent`, for a prompt that is still open), at your next prompt (`BeforeAgent`) or at the end of the session (`SessionEnd`). With several prompts open the wait ends once, after the last answer, because Gemini runs none of those calls before every prompt is answered. A heartbeat never ends it.
 - **What is sent.** `POST /api/tasks/<id>/activity` with the step events' headers, token handling, hosts and body, and one of these events: `{"step":"user_wait","state":"started","kind":"permission"}`, the same with `"kind":"question"`, or `{"step":"user_wait","state":"finished"}`. Never the prompt, the command, the tool's name or your answer.
 - **Never in the way.** The hooks print nothing and always exit 0, so Gemini shows its own prompt and your answer stands. The post runs in the background with a 2-second limit. In bash the signal needs `jq`.
 - **An older server.** One that does not know the signal answers `404` or `422`. The hooks then send no more waiting signals for that claim, and the heartbeats go on.
@@ -428,8 +429,10 @@ What it cannot promise. This was read in the source of Gemini CLI 0.74.1, not se
 - **A subagent's work can end the wait early.** Gemini's hook input names no subagent, so the session counts as one agent. When two subagents run at once, one that goes on ends the wait of the other, whose prompt may still be open.
 - **A little long.** Gemini has no event for your answer. After a yes the wait lasts until a tool finishes, so a long approved command still shows as waiting.
 - **A turn you stop at a prompt** has no event of its own. When you refuse every call of a message, the wait lasts until your next prompt, the end of the session or the next claim.
-- **Not seen at all:** a question written as plain text.
-- **Two sessions in one project directory** share `.stride/`, so one session going on can end the other's wait.
+- **An agent that ends its turn with a report** and asks nothing shows as waiting too, as long as it holds a task. So does a turn that ended in an error.
+- **A command in the background hides the wait after a turn** until the session closes, the task completes or the next claim, because Gemini has no event for its end. In bash this needs `jq`.
+- **A program left behind in another way** is not seen, so the wait shows while it runs: one started with `& disown` or inside another shell, on Windows any that a command leaves behind without `is_background` or Ctrl+B, and one started before the current claim.
+- **Two sessions in one project directory** share `.stride/`, so one session going on can end the other's wait, and the end of one's turn shows a wait while the other works.
 
 ### Environment Variable Caching
 
