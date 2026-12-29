@@ -115,6 +115,18 @@ test_marker_fresh_allows() {
   rm -rf "$proj"
 }
 
+# (D603) A .stride that is a link is not used, a fresh marker in it included.
+test_marker_through_link_blocks() {
+  local proj out ec=0
+  proj=$(mktemp -d)
+  write_marker "$proj/elsewhere" "$(now_iso)"
+  ln -s elsewhere/.stride "$proj/.stride"
+  out=$(run_gate "$proj" "stride-claiming-tasks") || ec=$?
+  assert_exit "marker in a linked .stride → blocks claiming" 2 "$ec"
+  assert_contains "marker in a linked .stride → block JSON on stdout" '"decision":"block"' "$out"
+  rm -rf "$proj"
+}
+
 test_marker_stale_blocks() {
   local proj
   proj=$(mktemp -d)
@@ -198,6 +210,7 @@ echo "Running stride-skill-gate.sh tests (Gemini variant)..."
 echo
 test_marker_missing_blocks
 test_marker_fresh_allows
+test_marker_through_link_blocks
 test_marker_stale_blocks
 test_stride_workflow_always_allowed
 test_non_stride_skill_always_allowed

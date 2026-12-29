@@ -133,8 +133,8 @@ emit_block() {
 
 MARKER="$PROJECT_DIR/.stride/.orchestrator_active"
 
-# --- Marker missing → block ---
-if [ ! -f "$MARKER" ]; then
+# --- Marker missing, or in a .stride that is a link (D603) → block ---
+if [ -L "$PROJECT_DIR/.stride" ] || [ ! -f "$MARKER" ]; then
   emit_block "Stride sub-skill '$SKILL' can only be activated from inside stride:stride-workflow. Activate stride:stride-workflow first; the orchestrator will dispatch this skill at the appropriate phase. (Set STRIDE_ALLOW_DIRECT=1 to bypass.)"
 fi
 

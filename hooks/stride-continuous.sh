@@ -62,7 +62,12 @@
 set -u
 
 PROJECT_DIR="${GEMINI_PROJECT_DIR:-${CLAUDE_PROJECT_DIR:-$PWD}}"
+# (D603) A .stride that is a link is never used: below a file, no path exists.
 STRIDE_DIR="$PROJECT_DIR/.stride"
+if [ -L "$STRIDE_DIR" ]; then
+  echo "stride-continuous: .stride is a link, so it is not used" >&2
+  STRIDE_DIR=/dev/null/.stride
+fi
 MODE_FILE="$STRIDE_DIR/.continuous-mode"
 STOP_FILE="$STRIDE_DIR/.continuous-stop"
 LOOP_STATE_FILE="$STRIDE_DIR/.loop-state.json"
@@ -91,10 +96,13 @@ forced_off() {
 }
 
 # write_atomic <path> <content> — temp file then mv, so a reader never sees
-# a half-written file.
+# a half-written file. (D603) mktemp's name cannot be a link made beforehand, and
+# a link at <path> is removed, as mv would move into a linked directory.
 write_atomic() {
-  local tmp="$1.tmp.$$"
-  if printf '%s\n' "$2" 2>/dev/null > "$tmp" && mv -f "$tmp" "$1" 2>/dev/null; then
+  local tmp
+  tmp=$(mktemp "$1.XXXXXX" 2>/dev/null) || return 1
+  [ -L "$1" ] && rm -f "$1" 2>/dev/null
+  if [ ! -L "$1" ] && printf '%s\n' "$2" 2>/dev/null > "$tmp" && mv -f "$tmp" "$1" 2>/dev/null; then
     return 0
   fi
   rm -f "$tmp" 2>/dev/null
@@ -121,11 +129,11 @@ file_sid() {
 cmd_on() {
   case "${1:-}" in command | words | env) ;; *) finish "$USAGE" 2 ;; esac
   if forced_off; then
-    rm -f "$MODE_FILE"
+    rm -f "$MODE_FILE" 2>/dev/null
     finish off 0
   fi
-  mkdir -p "$STRIDE_DIR" || finish off 0
-  rm -f "$STOP_FILE"
+  mkdir -p "$STRIDE_DIR" 2>/dev/null || finish off 0
+  rm -f "$STOP_FILE" 2>/dev/null
   # A mode the file does not record is not on: the stop gate reads only the
   # file, so announcing `on` without it would make the two disagree.
   if ! write_atomic "$MODE_FILE" "$(printf '{"session_id":"%s","started_at":"%s","source":"%s"}' \
@@ -139,7 +147,7 @@ cmd_on() {
 cmd_status() {
   local sid
   if forced_off; then
-    rm -f "$MODE_FILE"
+    rm -f "$MODE_FILE" 2>/dev/null
     finish off 0
   fi
   [ -f "$MODE_FILE" ] || finish off 0
@@ -147,7 +155,7 @@ cmd_status() {
   if [ -n "$sid" ] && [ "$sid" = "$(current_sid)" ]; then
     finish on 0
   fi
-  rm -f "$MODE_FILE"
+  rm -f "$MODE_FILE" 2>/dev/null
   finish off 0
 }
 
@@ -157,7 +165,7 @@ cmd_stop() {
 }
 
 cmd_off() {
-  rm -f "$MODE_FILE"
+  rm -f "$MODE_FILE" 2>/dev/null
   finish off 0
 }
 

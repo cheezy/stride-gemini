@@ -24,7 +24,51 @@ $ErrorActionPreference = 'Continue'
 $ProjectDir = $env:GEMINI_PROJECT_DIR
 if (-not $ProjectDir) { $ProjectDir = $env:CLAUDE_PROJECT_DIR }
 if (-not $ProjectDir) { $ProjectDir = (Get-Location).Path }
+# (D603) A project folder can hold files someone else made, so no write to the
+# plugin's state may follow a link out of it.
+
+# The attributes of what is at $Path itself, a link (a dangling one too) never
+# followed; -1 when nothing is there.
+function Get-StridePathAttribute {
+    param([string]$Path)
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    return [int](New-Object System.IO.FileInfo($full)).Attributes
+}
+
+function Test-StrideLink {
+    param([string]$Path)
+    $a = Get-StridePathAttribute -Path $Path
+    return ($a -ne -1 -and ($a -band [int][System.IO.FileAttributes]::ReparsePoint) -ne 0)
+}
+
+# Removes a link and leaves what it points at alone. Anything else stays.
+function Remove-StrideLink {
+    param([string]$Path)
+    if (-not (Test-StrideLink -Path $Path)) { return }
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    try { [System.IO.File]::Delete($full) } catch { }
+    # Windows removes a link to a directory only as a directory.
+    if (Test-StrideLink -Path $Path) { try { [System.IO.Directory]::Delete($full, $false) } catch { } }
+}
+
+# Renames the finished temporary file $Tmp onto the state file $Dest. A link
+# there is removed first: Move-Item would move INTO a linked directory. Throws
+# when it cannot, so the caller's catch cleans up.
+function Move-StrideStateFile {
+    param([string]$Tmp, [string]$Dest)
+    Remove-StrideLink -Path $Dest
+    if ((Test-StrideLink -Path $Dest) -or (Test-Path -LiteralPath $Dest -PathType Container)) {
+        throw 'the state path is not a file'
+    }
+    Move-Item -LiteralPath $Tmp -Destination $Dest -Force -ErrorAction Stop
+}
+
+# (D603) A .stride that is a link is never used: below a file, no path exists.
 $StrideDir = Join-Path $ProjectDir '.stride'
+if (Test-StrideLink -Path $StrideDir) {
+    [Console]::Error.WriteLine('stride-continuous: .stride is a link, so it is not used')
+    if ($env:OS -eq 'Windows_NT') { $StrideDir = Join-Path $PSCommandPath '.stride' } else { $StrideDir = '/dev/null/.stride' }
+}
 $ModeFile = Join-Path $StrideDir '.continuous-mode'
 $StopFile = Join-Path $StrideDir '.continuous-stop'
 $LoopStateFile = Join-Path $StrideDir '.loop-state.json'
@@ -59,11 +103,11 @@ function Remove-ModeFile {
 
 function Write-Atomic {
     param([string]$Path, [string]$Content)
-    $tmp = "$Path.tmp.$PID"
+    # (D603) A name nobody can have made a link of beforehand.
+    $tmp = $Path + '.' + [guid]::NewGuid().ToString('N')
     try {
         [IO.File]::WriteAllText($tmp, $Content + "`n", (New-Object System.Text.UTF8Encoding $false))
-        if (Test-Path -LiteralPath $Path -PathType Container) { throw 'target is a directory' }
-        Move-Item -LiteralPath $tmp -Destination $Path -Force -ErrorAction Stop
+        Move-StrideStateFile -Tmp $tmp -Dest $Path
         return $true
     } catch {
         Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue

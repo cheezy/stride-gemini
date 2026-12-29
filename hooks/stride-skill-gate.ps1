@@ -95,7 +95,11 @@ if ($cwdField) {
 
 $markerPath = Join-Path $projectDir '.stride/.orchestrator_active'
 
-if (-not (Test-Path $markerPath)) {
+# (D603) A .stride that is a link is not used, so it holds no marker.
+$strideItem = Get-Item -LiteralPath (Join-Path $projectDir '.stride') -Force -ErrorAction SilentlyContinue
+$strideLinked = $strideItem -and ($strideItem.Attributes -band [IO.FileAttributes]::ReparsePoint)
+
+if ($strideLinked -or -not (Test-Path $markerPath)) {
     Emit-Block "Stride sub-skill '$skill' can only be activated from inside stride:stride-workflow. Activate stride:stride-workflow first; the orchestrator will dispatch this skill at the appropriate phase. (Set STRIDE_ALLOW_DIRECT=1 to bypass.)"
 }
 

@@ -66,7 +66,7 @@ new_project() {
   cat > "$STUB/curl" <<'STUBEOF'
 #!/usr/bin/env bash
 d="$(cd "$(dirname "$0")" && pwd)"
-if [ "${1:-}" = "--version" ]; then echo "curl 8.7.1 (stub)"; exit 0; fi
+if [ "$*" = "-q --version" ]; then echo "curl 8.7.1 (stub)"; exit 0; fi
 out=""; hdr=""; prev=""; url=""
 for a in "$@"; do
   [ "$prev" = "-o" ] && out="$a"

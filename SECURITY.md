@@ -1,6 +1,6 @@
 # Security Model
 
-This document describes what the **stride-gemini** extension sends over the network for its claim heartbeat, session signal, step events and waiting signal, for a reviewer deciding whether to install it. Every claim is backed by the extension's own code: [`hooks/stride-hook.sh`](hooks/stride-hook.sh), its PowerShell twin [`hooks/stride-hook.ps1`](hooks/stride-hook.ps1), and [`hooks/hooks.json`](hooks/hooks.json).
+This document describes what the **stride-gemini** extension sends over the network, and how it treats the files of a project folder, for a reviewer deciding whether to install it. Every claim is backed by the extension's own code: [`hooks/stride-hook.sh`](hooks/stride-hook.sh), its PowerShell twin [`hooks/stride-hook.ps1`](hooks/stride-hook.ps1), and [`hooks/hooks.json`](hooks/hooks.json).
 
 ## Trust boundary
 
@@ -36,7 +36,7 @@ While no task is claimed, the same `heartbeat` and `heartbeat-post` phases, and 
 While a task is claimed, the hooks post step events (W3333, a port of stride W3273 and W3274): `claim` finished after a claim, `complete` started and the skipped steps just before a completion, and `explorer`, `planner` or `reviewer` started and finished around an `invoke_agent` dispatch.
 
 - **Request:** `POST /api/tasks/<id>/activity` with the heartbeat's headers, hosts, token handling and 2-second limit, and the body `{"claim_id":<n>,"events":[…],"client":{"plugin":"stride-gemini","version":"<v>"}}`. The body is written to a 0600 `.stride/.heartbeat-body.*` file and passed to curl as `--data-binary @file`, never in its argument list.
-- **The prompt is never read.** The `agent-step` phases read only the agent's name (`tool_input.agent_name`, else `tool_input.subagent_type`) and a top-level `tool_use_id`, inside `jq` (in PowerShell, one JSON parse whose text is dropped at once), each checked against a fixed charset; the prompt, any description and `tool_response` never reach a shell variable, a file or a request. The completion's skipped steps are read from `workflow_steps` in `.stride/.outcomes-<stem>.json` (name, `dispatched`, `reason_code` and `reason`, cut to 200 code points); that `reason` is the only free text a step post carries.
+- **The prompt is never read.** The `agent-step` phases read only the agent's name (`tool_input.agent_name`, else `tool_input.subagent_type`) and a top-level `tool_use_id`, inside `jq` (in PowerShell, one JSON parse whose text is dropped at once), each checked against a fixed charset; the prompt, any description and `tool_response` never reach a shell variable, a file or a request. The completion's skipped steps are read from `workflow_steps` in `.stride/.outcomes-<stem>.json` (name, `dispatched`, `reason_code` and `reason`, ending at its last whole word within 200 code points and left out when none fits, since half a secret would pass the server's redaction); that `reason` is the only free text a step post carries.
 - **Never sent:** the prompt, `tool_use_id`, the tool call's command, the agent name, hook output, file contents or diffs.
 - **Hook outcomes send the failing command.** A failed `after_doing` or `before_review` (W3284) posts the failing `.stride.md` line as `failed_command`, cut to 200 characters at a word boundary; the server redacts what it recognises. A command line can hold a secret, so keep secrets out of `.stride.md` lines. Its stdout and stderr are never sent. The attempt counters are empty files, `.stride/.hook-attempt.*`.
 - **Local files:** `.stride/.step-sent.*` (empty markers), `.stride/.agent-step.*` (a start time in milliseconds) and `.stride/.heartbeat-body.*` (removed after each post). Neither a symlinked `.stride/` nor a symlinked outcomes file or stamp is read. Log lines are tagged `step=<name>` and carry fixed fields only; never a body, a reason or the token.
@@ -56,4 +56,28 @@ While a task is claimed, the hooks tell the server when Gemini asks the user som
 
 ## Other network calls
 
-The claim's attachment download, the changed-files upload, the Stop gate and the continuous-mode wait script also call the same API URL; the README describes each. Not all of them keep the token off the command line yet: the changed-files upload in `hooks/stride-hook.sh` and the Stop gate in `hooks/stride-stop-gate.sh` pass it as a curl `-H` argument, so it is visible in the process list while that bounded call runs. The PowerShell twins make their calls in-process.
+| Request | When | What it sends |
+|---------|------|---------------|
+| `PUT /api/tasks/{id}/changed_files` | before and after the `after_doing` section, and once more if that upload failed | the task's per-file diff |
+| `GET /api/tasks/{id}/attachments/{id}` | after a claim that lists attachments | nothing |
+| `GET /api/tasks/{id}` and `GET /api/tasks/next` | when a turn ends, and in `stride-wait`, the wait for new work or a review | the identifiers to leave out, in the address |
+| `GET` of the `stride-gemini-marketplace` catalog on GitHub | once when the agent starts working on tasks (`check-plugin-current`) | nothing, and **no token** |
+
+## Rules for every request with the token
+
+- **The address and the token come from `.stride_auth.md` together.** If either is missing, or holds a character that does not belong in it, nothing is sent. Neither is taken from the text of a command the agent runs or from an environment variable.
+- **The address must be `https`.** Plain `http` is accepted only for `localhost` and `127.0.0.1`, spelled exactly so, and such a request does not go through a proxy set in your environment.
+- **The hooks and scripts never put the token or the diff in curl's arguments**, which other programs on the computer can read. (The `curl` commands the skills give the agent do hold the token, and the one that completes a task can hold the diff.) Their curl gets the token on standard input, and the diff from a temporary file only you can read. It is deleted after the request, or when the hook is interrupted; only a hook killed outright can leave it behind. PowerShell passes both inside its own process.
+- **Your curl settings file is ignored** (`curl -q`), and every request has a time limit.
+- **Redirects are not followed**, so the token cannot be carried to another server.
+- **A file named `.stride_auth.md` is never in the uploaded diff**, in any folder and in any letter case, whether or not git tracks or ignores it. A submodule appears only as its commit. A file that `.stride_auth.md` links to is left out as well. A copy under another name is an ordinary file, so keep such copies out of the project.
+
+## Project folders made by someone else
+
+The hooks run in every project you open, on every tool call, so the files in a project folder are not trusted.
+
+- **No write follows a link.** The hooks and scripts write their state files (in `.stride/`, plus `.stride-env-cache`, `.stride-changed-files.json`, `.stride-diff-upload-state` and `.stride-dirty-baseline`) to a temporary file and rename it into place, or create them only where nothing exists. A link in the place of one is replaced, or taken as an existing marker, and what it points at is left alone. The end-of-turn check allows the turn to end when its count is a link. `heartbeat.log` and the skip list are appended to only while they are regular files.
+- **The agent's own commands** write a few files in `.stride/` as the skills say, with a plain `>` or `tee`. Before every shell command the hook removes the links in `.stride/`, whatever their names, and those one folder down. A download into `.stride/attachments/` through a link is refused instead.
+- **A `.stride` that is a link is not used.** The hooks write, delete and send nothing on the strength of it, and the claim says so on standard error. The workflow stops at its first step and asks you to make it a real folder. Your `.stride.md` commands still run.
+- **`.stride-env-cache` is data.** Only the names the plugin itself writes are taken, each with one complete quoted value, and no part of the file is run. A file that ends inside a quote loads nothing. A base commit from it that `git` could read as an option is not used.
+- **Your `.stride.md` is still yours to read first.** Its commands run when you claim and complete tasks, so review it in a project you did not write.

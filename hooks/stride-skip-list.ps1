@@ -31,7 +31,39 @@
 $SkipProjectDir = $env:GEMINI_PROJECT_DIR
 if (-not $SkipProjectDir) { $SkipProjectDir = $env:CLAUDE_PROJECT_DIR }
 if (-not $SkipProjectDir) { $SkipProjectDir = (Get-Location).Path }
+# (D603) A project folder can hold files someone else made, so no write to the
+# plugin's state may follow a link out of it.
+
+# The attributes of what is at $Path itself, a link (a dangling one too) never
+# followed; -1 when nothing is there.
+function Get-StridePathAttribute {
+    param([string]$Path)
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    return [int](New-Object System.IO.FileInfo($full)).Attributes
+}
+
+function Test-StrideLink {
+    param([string]$Path)
+    $a = Get-StridePathAttribute -Path $Path
+    return ($a -ne -1 -and ($a -band [int][System.IO.FileAttributes]::ReparsePoint) -ne 0)
+}
+
+# Removes a link and leaves what it points at alone. Anything else stays.
+function Remove-StrideLink {
+    param([string]$Path)
+    if (-not (Test-StrideLink -Path $Path)) { return }
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    try { [System.IO.File]::Delete($full) } catch { }
+    # Windows removes a link to a directory only as a directory.
+    if (Test-StrideLink -Path $Path) { try { [System.IO.Directory]::Delete($full, $false) } catch { } }
+}
+
+
+# (D603) A .stride that is a link is never used: below a file, no path exists.
 $SkipStrideDir = Join-Path $SkipProjectDir '.stride'
+if (Test-StrideLink -Path $SkipStrideDir) {
+    if ($env:OS -eq 'Windows_NT') { $SkipStrideDir = Join-Path $PSCommandPath '.stride' } else { $SkipStrideDir = '/dev/null/.stride' }
+}
 $SkipFile = Join-Path $SkipStrideDir '.session-skip'
 $SkipUsage = 'usage: stride-skip-list.sh add <IDENTIFIER> <reason> [+seconds|epoch] | list | exclude | clear'
 $SkipReasons = @('failed', 'review_blocked', 'abandoned', 'hook_blocked', 'not_implementable', 'claim_blocked', 'waiting_external')
@@ -151,6 +183,9 @@ function Invoke-SkipAdd {
         if (-not (Test-Path -LiteralPath $SkipStrideDir -PathType Container)) {
             New-Item -ItemType Directory -Path $SkipStrideDir -Force -ErrorAction Stop | Out-Null
         }
+        # (D603) A link in the file's place is removed, never appended through.
+        Remove-StrideLink -Path $SkipFile
+        if (Test-StrideLink -Path $SkipFile) { throw 'the skip file is a link' }
         # An exclusive open is the lock: a second writer gets an IOException
         # and retries, so two adds at once both land, each line whole.
         $bytes = (New-Object System.Text.UTF8Encoding $false).GetBytes($line)

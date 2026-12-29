@@ -136,6 +136,20 @@ function Test-MarkerFreshAllows {
     } finally { Remove-Item -Recurse -Force $proj }
 }
 
+# (D603) A .stride that is a link is not used, a fresh marker in it included.
+function Test-MarkerThroughLinkBlocks {
+    $proj = New-TempProject
+    try {
+        $else = Join-Path $proj 'elsewhere'
+        New-Item -ItemType Directory -Path $else | Out-Null
+        Write-Marker $else (Now-Iso)
+        New-Item -ItemType SymbolicLink -Path (Join-Path $proj '.stride') -Target (Join-Path $else '.stride') | Out-Null
+        $r = Invoke-Gate -ProjectDir $proj -SkillName 'stride-claiming-tasks'
+        Assert-Eq 'marker in a linked .stride → blocks claiming' 2 $r.ExitCode
+        Assert-Contains 'marker in a linked .stride → block JSON' '"decision":"block"' $r.Stdout
+    } finally { Remove-Item -Recurse -Force $proj }
+}
+
 function Test-MarkerStaleBlocks {
     $proj = New-TempProject
     try {
@@ -195,6 +209,7 @@ Write-Host ''
 
 Test-MarkerMissingBlocks
 Test-MarkerFreshAllows
+Test-MarkerThroughLinkBlocks
 Test-MarkerStaleBlocks
 Test-StrideWorkflowAlwaysAllowed
 Test-NonStrideSkillAllowed

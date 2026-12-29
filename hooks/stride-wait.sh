@@ -84,9 +84,12 @@
 set -u
 
 PROJECT_DIR="${GEMINI_PROJECT_DIR:-${CLAUDE_PROJECT_DIR:-$PWD}}"
-STOP_FILE="$PROJECT_DIR/.stride/.continuous-stop"
-MARKER="$PROJECT_DIR/.stride/.orchestrator_active"
-SKIP_FILE="$PROJECT_DIR/.stride/.session-skip"
+# (D603) A .stride that is a link is never used: below a file, no path exists.
+STRIDE_DIR="$PROJECT_DIR/.stride"
+[ -L "$STRIDE_DIR" ] && STRIDE_DIR=/dev/null/.stride
+STOP_FILE="$STRIDE_DIR/.continuous-stop"
+MARKER="$STRIDE_DIR/.orchestrator_active"
+SKIP_FILE="$STRIDE_DIR/.session-skip"
 SKIP_HELPER="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/stride-skip-list.sh"
 NO_EXCLUDE=0
 EXCL=''
@@ -126,7 +129,7 @@ knob() {
 resolve_stride_api_url() {
   local _auth="$PROJECT_DIR/.stride_auth.md" _url=""
   if [ -f "$_auth" ]; then
-    _url=$(grep -E '\*\*API URL:\*\*' "$_auth" | grep -oE 'https?://[A-Za-z0-9._:/-]+' | head -n 1 || true)
+    _url=$(grep -E '\*\*API URL:\*\*' "$_auth" | grep -oE '`https?://[^`]*|https?://[^`<>)"[:space:]]+' | head -n 1 | tr -d '`' || true)
   fi
   printf '%s' "$_url"
 }
@@ -173,7 +176,7 @@ json_field() {
 }
 
 refresh_marker() {
-  [ -f "$MARKER" ] || return 0
+  [ -f "$MARKER" ] && [ ! -L "$MARKER" ] || return 0
   local _now _tmp
   _now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   _tmp=$(mktemp "$MARKER.XXXXXX" 2>/dev/null) || return 0
@@ -186,6 +189,14 @@ refresh_marker() {
   return 0
 }
 
+# (D603) curl's options that keep a request to this computer out of a proxy,
+# for an http address only: the resolvers let http through for this computer
+# alone, and --noproxy would replace the user's own no_proxy list for https.
+# Used unquoted, so that it adds two arguments or none.
+stride_no_proxy() {
+  case "$1" in http://*) printf '%s' '--noproxy localhost,127.0.0.1' ;; esac
+}
+
 # http_get <path> <max-time> — sets CODE (000 on a transport error) and
 # LONG_POLLED (1 when the response carried `x-stride-wait: 1`), and leaves the
 # body in $BODY_FILE. The token reaches curl only on stdin.
@@ -193,7 +204,7 @@ http_get() {
   : > "$BODY_FILE"
   : > "$CODE_FILE"
   : > "$HDR_FILE"
-  printf 'Authorization: Bearer %s\n' "$TOKEN" | curl -q -s --globoff --proto "$PROTO" \
+  printf 'Authorization: Bearer %s\n' "$TOKEN" | curl -q -s --globoff $(stride_no_proxy "$API") --proto "$PROTO" \
     --max-time "$2" -A "$UA" -H @- -D "$HDR_FILE" -w '%{stderr}%{http_code}' \
     -o "$BODY_FILE" "$API$1" 2> "$CODE_FILE"
   local _rc=$?
@@ -253,14 +264,18 @@ PROTO=''
 case "$API" in
   https://?*) PROTO='=https' ;;
   http://*)
-    if printf '%s' "$API" | grep -Eq '^http://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]*)?$'; then
+    if printf '%s' "$API" | grep -Eq '^http://(localhost|127\.0\.0\.1)(:[0-9]*)?$'; then
       PROTO='=http'
     fi
     ;;
 esac
+# (D603) The same rules as the hooks: a value with any other character is
+# refused whole, never cut short to something else.
+printf '%s' "$API" | grep -qE '^https?://[A-Za-z0-9._:-]+(/[A-Za-z0-9._/-]*)?$' || PROTO=''
+case "$TOKEN" in *[!A-Za-z0-9._~+/=-]*) TOKEN='' ;; esac
 [ -n "$TOKEN" ] && [ -n "$PROTO" ] || finish 'config missing' 4
 
-UA=$(curl --version 2>/dev/null | head -n 1)
+UA=$(curl -q --version 2>/dev/null | head -n 1)
 UA="${UA#curl }"; UA="${UA%% *}"
 case "$UA" in '' | *[!0-9.]*) UA='8' ;; esac
 UA="curl/$UA"

@@ -196,17 +196,33 @@ PROJECT_DIR=$(printf '%s' "$INPUT" \
 if [ -z "$PROJECT_DIR" ]; then
   PROJECT_DIR="${GEMINI_PROJECT_DIR:-${CLAUDE_PROJECT_DIR:-.}}"
 fi
-LOOP_STATE_FILE="$PROJECT_DIR/.stride/.loop-state.json"
+# (D603) A .stride that is a link is never used: below a file, no path exists.
+STRIDE_DIR="$PROJECT_DIR/.stride"
+[ -L "$STRIDE_DIR" ] && STRIDE_DIR=/dev/null/.stride
+LOOP_STATE_FILE="$STRIDE_DIR/.loop-state.json"
 # (W3328) The session's skip list, read only through stride-skip-list.sh, which
 # validates every identifier. A task on it is never named claimable here.
-SKIP_FILE="$PROJECT_DIR/.stride/.session-skip"
+SKIP_FILE="$STRIDE_DIR/.session-skip"
 # The helper sits beside this script. Parameter expansion, not dirname: nothing
 # at top level may run an external command it does not need.
 case "$0" in
   */*) SKIP_HELPER="${0%/*}/stride-skip-list.sh" ;;
   *) SKIP_HELPER="./stride-skip-list.sh" ;;
 esac
-BLOCK_COUNTER_FILE="$PROJECT_DIR/.stride/.stop-gate-blocks"
+# Writes stdin to the state file $1 through a temporary file and a rename, so a
+# link there is replaced, never written through.
+stride_state_write() {
+  local _sw_tmp
+  mkdir -p "$STRIDE_DIR" 2>/dev/null || return 1
+  _sw_tmp=$(mktemp "$STRIDE_DIR/state.XXXXXX" 2>/dev/null) || return 1
+  [ -L "$1" ] && rm -f "$1" 2>/dev/null
+  if cat > "$_sw_tmp" 2>/dev/null && [ ! -L "$1" ] && [ ! -d "$1" ] && mv -f "$_sw_tmp" "$1" 2>/dev/null; then
+    return 0
+  fi
+  rm -f "$_sw_tmp" 2>/dev/null
+  return 1
+}
+BLOCK_COUNTER_FILE="$STRIDE_DIR/.stop-gate-blocks"
 # W2183. The held-claim condition's local evidence. This port already writes a
 # claim env cache carrying TASK_IDENTIFIER and TASK_STATUS, so nothing new is
 # invented here -- the gate simply starts reading what the hook already writes.
@@ -277,8 +293,8 @@ reset_counter() {
 # in_progress. A waiting record that is ours but does not parse or validate is
 # reported as an unsanctioned stop — never a crash and never a block — unless
 # a claim is held, when the held-claim rule below decides.
-CONTINUOUS_MODE_FILE="$PROJECT_DIR/.stride/.continuous-mode"
-CONTINUOUS_WAITING_FILE="$PROJECT_DIR/.stride/.continuous-waiting"
+CONTINUOUS_MODE_FILE="$STRIDE_DIR/.continuous-mode"
+CONTINUOUS_WAITING_FILE="$STRIDE_DIR/.continuous-waiting"
 if [ -f "$CONTINUOUS_WAITING_FILE" ] && [ -f "$CONTINUOUS_MODE_FILE" ]; then
   _cw_current=$(printf '%s' "$INPUT" | jq -r 'try (if (.session_id | type) == "string" then .session_id else "" end) catch ""' 2>/dev/null || printf '')
   [ -n "$_cw_current" ] || _cw_current="${GEMINI_SESSION_ID:-}"
@@ -442,15 +458,16 @@ fi
 command -v curl > /dev/null 2>&1 || permit "curl is not available"
 
 # Resolvers duplicated locally rather than sourcing stride-hook.sh, which would
-# execute ~1,600 lines of file-scope code on every turn end. The $COMMAND
-# fallback half those functions carry is deliberately dropped: there is no
-# intercepted command in a turn-end hook, so it would be dead code that only
-# widens the surface.
+# execute ~1,600 lines of file-scope code on every turn end.
+# (D603) The same rules as that file's stride_heartbeat_auth_url and
+# stride_heartbeat_auth_token: https, or plain http to this computer only, and
+# characters that cannot start a new header line. Anything else prints nothing.
 resolve_stride_api_url() {
   local _auth="$PROJECT_DIR/.stride_auth.md" _url=""
-  if [ -f "$_auth" ]; then
-    _url=$(grep -E '\*\*API URL:\*\*' "$_auth" 2>/dev/null | grep -oE 'https?://[A-Za-z0-9._:/-]+' | head -n 1 || true)
-  fi
+  [ -f "$_auth" ] || return 0
+  _url=$(grep -E '\*\*API URL:\*\*' "$_auth" 2>/dev/null | grep -oE '`https?://[^`]*|https?://[^`<>)"[:space:]]+' | head -n 1 | tr -d '`' || true)
+  _url=${_url%/}
+  printf '%s' "$_url" | grep -qE '^(https://[A-Za-z0-9._:-]+|http://(localhost|127\.0\.0\.1)(:[0-9]+)?)(/[A-Za-z0-9._/-]*)?$' || return 0
   printf '%s' "$_url"
 }
 
@@ -459,9 +476,11 @@ resolve_stride_api_url() {
 # Prints on stdout so it is ONLY ever captured in $( ); never logged.
 resolve_stride_api_token() {
   local _auth="$PROJECT_DIR/.stride_auth.md" _tok=""
-  if [ -f "$_auth" ]; then
-    _tok=$(grep -E '\*\*API Token:\*\*' "$_auth" 2>/dev/null | grep -oE '`[^`]+`' | head -n 1 | tr -d '`' || true)
-  fi
+  [ -f "$_auth" ] || return 0
+  _tok=$(grep -E '\*\*API Token:\*\*' "$_auth" 2>/dev/null | grep -oE '`[^`]+`' | head -n 1 | tr -d '`' || true)
+  case "$_tok" in
+    '' | *[!A-Za-z0-9._~+/=-]*) return 0 ;;
+  esac
   printf '%s' "$_tok"
 }
 
@@ -471,68 +490,6 @@ _token=$(resolve_stride_api_token)
 if [ -z "$_api_base" ] || [ -z "$_token" ]; then
   permit "no API URL or token could be resolved"
 fi
-
-# Refuse to put a bearer token on the wire in cleartext to anywhere but
-# loopback. The URL is read from .stride_auth.md, which anything with write
-# access to the repo can edit, and this request now fires UNATTENDED on every
-# turn end with no tool call and no approval prompt — so a one-line edit to the
-# `**API URL:**` line would otherwise silently forward the production token to
-# an attacker host. Loopback stays permitted because local development uses
-# http://localhost. The diagnostic names the HOST so a redirect is visible; it
-# never names the token, and it is stderr-only.
-# Host extraction, in RFC 3986 order, because each step closes a way to smuggle
-# a non-loopback host past the check:
-#   authority  — everything after the scheme, up to the first '/'
-#   userinfo   — drop through the LAST '@'; without this "http://evil.tld@localhost"
-#                reads as one opaque string and is refused (harmless) while
-#                "http://localhost@evil.tld" would too, but for the wrong reason
-#   IPv6       — a bracketed literal keeps its brackets; splitting on the first
-#                ':' would reduce "[::1]:4000" to "[" and, worse, reduce EVERY
-#                bracketed host to "[", so a single allow-listed "[" would admit
-#                any public IPv6 address
-#   port       — only then split on ':'
-#   trailing . — "localhost." resolves the same as "localhost"
-#   case       — hostnames are case-insensitive, so fold before comparing
-_auth_part="${_api_base#*://}"
-_auth_part="${_auth_part%%/*}"
-_auth_part="${_auth_part##*@}"
-case "$_auth_part" in
-  \[*\]*) _host="${_auth_part%%\]*}]" ;;
-  *)        _host="${_auth_part%%:*}" ;;
-esac
-# ALL trailing dots, matching the twin's TrimEnd('.'): stripping only one left
-# "127.0.0.1.." permitted on one half and not the other. Every such form still
-# resolves to loopback, so this is reason parity rather than a security gap.
-while case "$_host" in *.) true ;; *) false ;; esac; do _host="${_host%.}"; done
-_host=$(printf '%s' "$_host" | tr '[:upper:]' '[:lower:]')
-# Lowercase-only, deliberately: the resolver's own extraction regex is
-# `https?://`, so a mixed-case scheme never yields a URL at all and both halves
-# reach the earlier "no API URL or token could be resolved" permit. Accepting
-# uppercase here would be dead code that only diverges from the twin's reason.
-case "$_api_base" in
-  https://*) ;;
-  http://*)
-    case "$_host" in
-      localhost|"[::1]"|::1) ;;
-      # The whole 127.0.0.0/8 block is loopback — but a PREFIX test on "127."
-      # is not that test: "127.0.0.1.evil.example.com" is a perfectly ordinary
-      # public domain that starts with those four characters, and a bare 127.*
-      # glob would hand it the token in cleartext. Require numeric octets only.
-      # A dotted quad with every octet bounded 0-255. A "127." prefix plus a
-      # digits-and-dots filter is NOT that test: it admits 127.0.0.1.2 and
-      # 127.999.999.999, which are NAMES rather than addresses — on a host with
-      # a DNS search domain they resolve to something attacker-reachable, and
-      # the token would go there in cleartext. The twin uses this alternation.
-      127.*)
-        if ! printf '%s' "$_host" | grep -qE '^127(\.(25[0-5]|2[0-4][0-9]|[01]?[0-9]?[0-9])){3}$'; then
-          permit "the API base URL uses cleartext http to the non-loopback host $_host"
-        fi
-        ;;
-      *) permit "the API base URL uses cleartext http to the non-loopback host $_host" ;;
-    esac
-    ;;
-  *) permit "the API base URL has no recognised scheme" ;;
-esac
 
 # ONE request, whichever condition is in play. In held mode the identifier came
 # from a file this plugin's own hook wrote and has already passed the anchored
@@ -549,11 +506,19 @@ fi
 
 _next_base="$_req_url"
 
+# (D603) curl's options that keep a request to this computer out of a proxy,
+# for an http address only: the resolvers let http through for this computer
+# alone, and --noproxy would replace the user's own no_proxy list for https.
+# Used unquoted, so that it adds two arguments or none.
+stride_no_proxy() {
+  case "$1" in http://*) printf '%s' '--noproxy localhost,127.0.0.1' ;; esac
+}
+
 # -s and 2>/dev/null together: no progress meter, and no curl error line
 # carrying the Authorization header can reach fd 2 either.
 gate_get() {
-  curl -s --connect-timeout 3 --max-time 5 -w '\n%{http_code}' \
-    -H "Authorization: Bearer $_token" \
+  printf 'Authorization: Bearer %s\n' "$_token" | curl -q -s --globoff $(stride_no_proxy "$_api_base") \
+    --proto '=http,https' --connect-timeout 3 --max-time 5 -w '\n%{http_code}' -H @- \
     "$1" 2>/dev/null || printf ''
 }
 
@@ -787,13 +752,18 @@ fi
 # than being redundant with it. The two halves consequently permit for the same
 # reason on a directory and for different (both bounding-related) reasons on a
 # character device.
+# (D603) [ -L ] does not dereference, so it catches a link to a regular file and
+# one to nothing, which the test after it does not.
+if [ -L "$BLOCK_COUNTER_FILE" ]; then
+  permit "the block counter is a symbolic link, so a block could not be bounded safely"
+fi
 if [ -e "$BLOCK_COUNTER_FILE" ] && [ ! -f "$BLOCK_COUNTER_FILE" ]; then
   permit "the block counter is not a regular file, so a block could not be bounded"
 fi
-if ! mkdir -p "$PROJECT_DIR/.stride" 2>/dev/null; then
+if ! mkdir -p "$STRIDE_DIR" 2>/dev/null; then
   permit "the .stride directory could not be created"
 fi
-if ! printf '%s %s\n' "$COUNTER_KEY" "$((_count + 1))" > "$BLOCK_COUNTER_FILE" 2>/dev/null; then
+if ! printf '%s %s\n' "$COUNTER_KEY" "$((_count + 1))" | stride_state_write "$BLOCK_COUNTER_FILE"; then
   permit "the block count could not be recorded, and an uncounted block cannot be bounded"
 fi
 # Read the count BACK. A write that reports success but does not persist is the

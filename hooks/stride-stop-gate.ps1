@@ -140,7 +140,50 @@ if (-not $ProjectDir) { $ProjectDir = [System.Environment]::GetEnvironmentVariab
 if (-not $ProjectDir) { $ProjectDir = [System.Environment]::GetEnvironmentVariable('CLAUDE_PROJECT_DIR') }
 if (-not $ProjectDir) { $ProjectDir = '.' }
 
+# (D603) A project folder can hold files someone else made, so no write to the
+# plugin's state may follow a link out of it.
+
+# The attributes of what is at $Path itself, a link (a dangling one too) never
+# followed; -1 when nothing is there.
+function Get-StridePathAttribute {
+    param([string]$Path)
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    return [int](New-Object System.IO.FileInfo($full)).Attributes
+}
+
+function Test-StrideLink {
+    param([string]$Path)
+    $a = Get-StridePathAttribute -Path $Path
+    return ($a -ne -1 -and ($a -band [int][System.IO.FileAttributes]::ReparsePoint) -ne 0)
+}
+
+# Removes a link and leaves what it points at alone. Anything else stays.
+function Remove-StrideLink {
+    param([string]$Path)
+    if (-not (Test-StrideLink -Path $Path)) { return }
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    try { [System.IO.File]::Delete($full) } catch { }
+    # Windows removes a link to a directory only as a directory.
+    if (Test-StrideLink -Path $Path) { try { [System.IO.Directory]::Delete($full, $false) } catch { } }
+}
+
+# Renames the finished temporary file $Tmp onto the state file $Dest. A link
+# there is removed first: Move-Item would move INTO a linked directory. Throws
+# when it cannot, so the caller's catch cleans up.
+function Move-StrideStateFile {
+    param([string]$Tmp, [string]$Dest)
+    Remove-StrideLink -Path $Dest
+    if ((Test-StrideLink -Path $Dest) -or (Test-Path -LiteralPath $Dest -PathType Container)) {
+        throw 'the state path is not a file'
+    }
+    Move-Item -LiteralPath $Tmp -Destination $Dest -Force -ErrorAction Stop
+}
+
+# (D603) A .stride that is a link is never used: below a file, no path exists.
 $StrideDir        = Join-Path $ProjectDir '.stride'
+if (Test-StrideLink -Path $StrideDir) {
+    if ($env:OS -eq 'Windows_NT') { $StrideDir = Join-Path $PSCommandPath '.stride' } else { $StrideDir = '/dev/null/.stride' }
+}
 $LoopStateFile    = Join-Path $StrideDir '.loop-state.json'
 # W2183. The held-claim condition's local evidence: the claim env cache this
 # plugin's own hook already writes. Nothing new is invented here.
@@ -206,8 +249,8 @@ function Reset-BlockCounter {
 # records (stride's states 1-4), so state 5 is self-contained here. The current
 # session is the AfterAgent payload's session_id, else GEMINI_SESSION_ID, else
 # CLAUDE_SESSION_ID (see the shell half).
-$ContinuousModeFile = Join-Path $ProjectDir '.stride/.continuous-mode'
-$ContinuousWaitingFile = Join-Path $ProjectDir '.stride/.continuous-waiting'
+$ContinuousModeFile = Join-Path $StrideDir '.continuous-mode'
+$ContinuousWaitingFile = Join-Path $StrideDir '.continuous-waiting'
 if ((Test-Path -LiteralPath $ContinuousWaitingFile) -and (Test-Path -LiteralPath $ContinuousModeFile)) {
     $cwCurrent = ''
     if ($rawInput) {
@@ -402,17 +445,26 @@ if ($completedIdent.Length -gt 64) { Invoke-Permit 'the completed identifier is 
 
 # --- Credential resolution ----------------------------------------------
 # Duplicated locally rather than dot-sourcing stride-hook.ps1, which would
-# execute ~1,500 lines of file-scope code on every turn end. The $COMMAND
-# fallback half that file's resolvers carry is deliberately dropped: there is no
-# intercepted command in a turn-end hook.
+# execute ~1,500 lines of file-scope code on every turn end.
+# (D603) The same rules as that file's Read-HeartbeatAuth: https, or plain http to
+# this computer only, and characters that cannot start a new header line.
 function Resolve-StopGateApiUrl {
     $auth = Join-Path $ProjectDir '.stride_auth.md'
     if (-not (Test-Path -LiteralPath $auth -PathType Leaf)) { return '' }
     try {
         foreach ($line in (Get-Content -LiteralPath $auth -ErrorAction Stop)) {
             if ($line -match '\*\*API URL:\*\*') {
-                $m = [regex]::Match($line, 'https?://[A-Za-z0-9._:/-]+')
-                if ($m.Success) { return $m.Value }
+                $m = [regex]::Match($line, '`https?://[^`]*|https?://[^`<>)"\s]+')
+                if (-not $m.Success) { continue }
+                $url = $m.Value.TrimStart('`')
+                if ($url.EndsWith('/')) { $url = $url.Substring(0, $url.Length - 1) }
+                if ($url -cnotmatch '\A(https://[A-Za-z0-9._:-]+|http://(localhost|127\.0\.0\.1)(:[0-9]+)?)(/[A-Za-z0-9._/-]*)?\z') { return '' }
+                if ($url -like 'http://*' -and $PSVersionTable.PSVersion.Major -ge 6) {
+                    # PowerShell 7 sends even a request to this computer through a
+                    # proxy named in http_proxy; Windows PowerShell never does.
+                    [System.Net.Http.HttpClient]::DefaultProxy = New-Object System.Net.WebProxy
+                }
+                return $url
             }
         }
     } catch { return '' }
@@ -429,7 +481,9 @@ function Resolve-StopGateApiToken {
         foreach ($line in (Get-Content -LiteralPath $auth -ErrorAction Stop)) {
             if ($line -match '\*\*API Token:\*\*') {
                 $m = [regex]::Match($line, '`([^`]+)`')
-                if ($m.Success) { return $m.Groups[1].Value }
+                if (-not $m.Success) { continue }
+                if ($m.Groups[1].Value -cnotmatch '\A[A-Za-z0-9._~+/=-]+\z') { return '' }
+                return $m.Groups[1].Value
             }
         }
     } catch { return '' }
@@ -440,43 +494,6 @@ $apiBase = Resolve-StopGateApiUrl
 $apiToken = Resolve-StopGateApiToken
 # Names the PAIR, never a value.
 if (-not $apiBase -or -not $apiToken) { Invoke-Permit 'no API URL or token could be resolved' }
-
-# Refuse to put a bearer token on the wire in cleartext to anywhere but
-# loopback — same rule, same reasons, and the same permit reasons as the bash
-# half. The URL is read from .stride_auth.md, which anything with write access
-# to the repo can edit, and this request fires UNATTENDED on every turn end.
-# Same extraction order as the bash half, step for step — see the comment there
-# for why each step exists. The IPv6 step is the one that matters most: a naive
-# split on the first ':' reduces EVERY bracketed host to "[", so allow-listing
-# "[" would admit any public IPv6 address in cleartext.
-$apiAuthority = $apiBase -replace '\A[a-zA-Z][a-zA-Z0-9+.-]*://', ''
-$apiAuthority = ($apiAuthority -split '/')[0]
-if ($apiAuthority.Contains('@')) { $apiAuthority = $apiAuthority.Substring($apiAuthority.LastIndexOf('@') + 1) }
-if ($apiAuthority.StartsWith('[')) {
-    $close = $apiAuthority.IndexOf(']')
-    $apiHost = if ($close -ge 0) { $apiAuthority.Substring(0, $close + 1) } else { $apiAuthority }
-} else {
-    $apiHost = ($apiAuthority -split ':')[0]
-}
-$apiHost = $apiHost.TrimEnd('.').ToLowerInvariant()
-# -cmatch, not -match: PowerShell's default matching is case-INSENSITIVE, which
-# would accept "Http://" here while the bash half's literal glob refuses it —
-# both permit, but with different reasons, in a pair of files whose stated
-# invariant is that they report identically.
-if ($apiBase -cmatch '\Ahttps://') {
-    # fine
-} elseif ($apiBase -cmatch '\Ahttp://') {
-    # A dotted quad with every octet bounded 0-255 — not a "127." prefix
-    # ("127.0.0.1.evil.example.com" is an ordinary public domain), and not a
-    # loose [0-9]{1,3} either, which would accept 127.999.999.999. The bash
-    # half uses the identical alternation, so both accept exactly one set.
-    if ($apiHost -ne 'localhost' -and $apiHost -ne '[::1]' -and $apiHost -ne '::1' -and
-        $apiHost -cnotmatch '\A127(\.(25[0-5]|2[0-4][0-9]|[01]?[0-9]?[0-9])){3}\z') {
-        Invoke-Permit "the API base URL uses cleartext http to the non-loopback host $apiHost"
-    }
-} else {
-    Invoke-Permit 'the API base URL has no recognised scheme'
-}
 
 # --- Network leg --------------------------------------------------------
 # Invoke-WebRequest returns .Content as a Byte[] or a String depending on the
@@ -565,7 +582,7 @@ $nextBase = $reqUri
 # at this gate's own file, so both halves read one list. No skip file, or no
 # continuous-mode file of ours, means the request and every answer below are
 # the ones this gate always made.
-$SkipFilePath = Join-Path $ProjectDir '.stride/.session-skip'
+$SkipFilePath = Join-Path $StrideDir '.session-skip'
 $skipLoaded = $false
 $excl = ''
 if ($GateMode -ne 'held' -and (Test-Path -LiteralPath $SkipFilePath -PathType Leaf) -and
@@ -791,6 +808,10 @@ if (($count + 1) -gt $StopGateMaxBlocks) {
 # guarantee is the read-back below. Both halves reject a DIRECTORY identically;
 # on a character device this half permits via the read-back instead, with a
 # different but equally bounding-related reason.
+# (D603) A link, to a regular file or to nothing, is refused first.
+if (Test-StrideLink -Path $BlockCounterFile) {
+    Invoke-Permit 'the block counter is a symbolic link, so a block could not be bounded safely'
+}
 if ((Test-Path -LiteralPath $BlockCounterFile) -and
     -not (Test-Path -LiteralPath $BlockCounterFile -PathType Leaf)) {
     Invoke-Permit 'the block counter is not a regular file, so a block could not be bounded'
@@ -803,8 +824,12 @@ try {
     Invoke-Permit 'the .stride directory could not be created'
 }
 try {
-    Set-Content -LiteralPath $BlockCounterFile -Value "$CounterKey $($count + 1)" -ErrorAction Stop
+    # Through a temporary file and a rename: a link there is never written through.
+    $bcTmp = Join-Path $StrideDir ('state.' + [guid]::NewGuid().ToString('N'))
+    Set-Content -LiteralPath $bcTmp -Value "$CounterKey $($count + 1)" -ErrorAction Stop
+    Move-StrideStateFile -Tmp $bcTmp -Dest $BlockCounterFile
 } catch {
+    Remove-Item -LiteralPath $bcTmp -Force -ErrorAction SilentlyContinue
     Invoke-Permit 'the block count could not be recorded, and an uncounted block cannot be bounded'
 }
 # Read the count BACK. A write that reports success but does not persist is the

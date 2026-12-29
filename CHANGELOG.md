@@ -23,6 +23,33 @@ The audit also found **zero** GitHub releases without a matching tag, so the rec
 
 ## [Unreleased]
 
+## [1.65.0] - 2026-12-28
+
+**To update from 1.64.0:** run `gemini extensions update stride-gemini`, then start a new Gemini CLI session.
+
+### Security
+
+These are the fixes of stride 1.103.0 (D599 and D600), brought to this port (D603).
+
+- **The API address and the token come only from `.stride_auth.md`.** The diff upload and its retry could take either from the text of the agent's command, or pair one from the command with one from the file. Now both come from the file, or nothing is sent. **If your project has no `.stride_auth.md`, diffs are no longer uploaded.**
+- **Plain `http` is refused** for every request with the token, unless the address is exactly `localhost` or `127.0.0.1`. Give a Stride server at another address `https`. An address or token with a character that does not belong is refused whole.
+- **The token and the diff are no longer in curl's arguments**, where other programs on the computer could read them. curl gets the token on standard input and the diff from a private temporary file. Every request with curl ignores your curl settings file and has a time limit; the diff upload had none.
+- **A `.stride_auth.md` in any folder is never in the uploaded diff**, in any letter case, tracked by git or not. Its text also stays out of other files' entries, where a file named like a pattern (`*.md`), a file replaced by a folder, or a submodule could bring it in. A file that `.stride_auth.md` links to and `.stride-env-cache` are left out as well. This also holds when a command in `## after_doing` changes folder.
+- A request to a server on your own computer no longer goes through a proxy set in your environment. The PowerShell scripts no longer follow a redirect with the token.
+- **The hooks no longer write through a link in the project folder.** A project made by someone else could hold a link in place of one of the plugin's state files, and a hook would overwrite the file it pointed at, before any task was claimed. State files are now written to a temporary file and renamed into place, or created only where nothing exists. The log and the skip list are appended to only while they are regular files. The hook also removes the links in `.stride` before every shell command, for the files the agent's own commands write there.
+- **A `.stride` folder that is itself a link is not used.** Your `.stride.md` commands still run, but the hooks record nothing: no live reports and no diff are sent, continuous mode and the skip list stay off, the end-of-turn check allows the turn to end, and the sub-skills stay blocked. The workflow stops at its first step and says so. **If you link `.stride` yourself, for example from a git worktree, make it a real folder.**
+- **Nothing in `.stride-env-cache` is run as shell code any more.** The Bash hook ran the file's text, so it could hold a command that someone who had read only `.stride.md` would not see. Both hooks now take the known names only, each with one complete quoted value, as plain text. A file that ends inside a quote loads nothing. A base commit that `git` could read as an option is not used.
+- **The server's reply to a completion can set only the plugin's own names** for the `## after_goal` section. Any other, such as `PATH` or `BASH_ENV`, could make the section run another program.
+- **A skipped step's reason is no longer cut in the middle of a word.** Half a token at the cut could pass the server's redaction. A reason over 200 characters now ends at its last whole word, and is left out when not even one fits, as a failed command already was.
+
+### Fixed
+
+- `stride-hook.ps1` builds its uploads and checks without options that Windows PowerShell 5.1 does not have (D603). Not run on 5.1.
+
+### Changed
+
+- `SECURITY.md` lists every request the plugin makes, the rules for the token, and what the hooks do in a project folder made by someone else. The new suites `hooks/test-stride-auth.sh` and `hooks/test-stride-state.sh` test those rules for both the Bash and the PowerShell scripts (D603).
+
 ## [1.64.0] - 2026-12-26
 
 **To update from 1.63.1:** run `gemini extensions update stride-gemini`, then start a new Gemini CLI session.

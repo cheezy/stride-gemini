@@ -49,6 +49,13 @@ assert_contains() {
   fi
 }
 
+# (D603) The hooks take the API address and token from .stride_auth.md only.
+# $1 = project dir, $2 = token, $3 = address.
+write_auth() {
+  printf -- '- **API URL:** `%s`\n- **API Token:** `%s`\n' \
+    "${3:-https://stride.example.com}" "${2:-tok}" > "$1/.stride_auth.md"
+}
+
 assert_exit() {
   local label="$1" expected="$2" actual="$3"
   if [ "$expected" -eq "$actual" ]; then
@@ -1646,6 +1653,10 @@ for a in "\$@"; do
       ;;
   esac
   case "\$a" in
+    @-)
+      # (D603) The Authorization header, which arrives on stdin.
+      { printf 'STDIN: '; cat; } >> "$fixture"
+      ;;
     @*)
       printf 'BODY:\n' >> "$fixture"
       cat "\${a#@}" >> "$fixture" 2>/dev/null || true
@@ -1693,9 +1704,10 @@ echo "ran after_doing"
 ```
 STRIDE
     printf "TASK_ID='42'\nTASK_BASE_REF='%s'\n" "$PUT_BASE" > .stride-env-cache
+    write_auth . test_token_abc123
   }
 
-  # 9a: PUT-success — token+URL in $COMMAND triggers a PUT with the snapshot body
+  # 9a: PUT-success — token+URL in .stride_auth.md trigger a PUT with the snapshot body
   PUT_DIR=$(mktemp -d)
   STUB_DIR=$(mktemp -d)
   PUT_FIXTURE="$PUT_DIR/curl-call.txt"
@@ -1709,7 +1721,7 @@ STRIDE
     PUT_CONTENTS=$(cat "$PUT_FIXTURE")
     assert_contains "9a: PUT call targets /api/tasks/42/changed_files" \
       "https://stride.example.com/api/tasks/42/changed_files" "$PUT_CONTENTS"
-    assert_contains "9a: PUT call sends Bearer token from \$COMMAND" \
+    assert_contains "9a: PUT call sends the token of .stride_auth.md on stdin" \
       "Bearer test_token_abc123" "$PUT_CONTENTS"
     assert_contains "9a: PUT call uses PUT method" "X PUT " "$PUT_CONTENTS"
     # D61: body must be a wrapped JSON object whose "changed_files" value is the
@@ -1752,18 +1764,19 @@ STRIDE
   fi
   rm -rf "$PUT_DIR" "$STUB_DIR"
 
-  # 9b: No Authorization header in $COMMAND → no PUT call
+  # 9b: no .stride_auth.md → no PUT call, whatever the command holds (D603)
   NOTOK_DIR=$(mktemp -d)
   STUB_DIR=$(mktemp -d)
   NOTOK_FIXTURE="$NOTOK_DIR/curl-call.txt"
   make_curl_stub "$STUB_DIR" "$NOTOK_FIXTURE" 0
   (
     setup_put_repo "$NOTOK_DIR" || exit 1
-    COMPLETE_JSON='{"tool_input":{"command":"curl -X PATCH https://stride.example.com/api/tasks/42/complete"}}'
+    rm -f .stride_auth.md
+    COMPLETE_JSON='{"tool_input":{"command":"curl -X PATCH https://stride.example.com/api/tasks/42/complete -H \"Authorization: Bearer test_token\""}}'
     echo "$COMPLETE_JSON" | CLAUDE_PROJECT_DIR="$PWD" PATH="$STUB_DIR:$PATH" bash "$HOOK_SCRIPT" pre > /dev/null 2>&1
   )
   if [ ! -f "$NOTOK_FIXTURE" ]; then
-    echo -e "  ${GREEN}PASS${RESET}: 9b: no Bearer token in \$COMMAND → PUT skipped"
+    echo -e "  ${GREEN}PASS${RESET}: 9b: no .stride_auth.md → PUT skipped, whatever the command holds"
     PASS=$((PASS + 1))
   else
     echo -e "  ${RED}FAIL${RESET}: 9b: PUT was made despite missing token: $(cat "$NOTOK_FIXTURE")"
@@ -1812,6 +1825,7 @@ echo "ran"
 ```
 STRIDE
     printf "TASK_BASE_REF='%s'\n" "$BASE" > .stride-env-cache
+    write_auth .
     COMPLETE_JSON='{"tool_input":{"command":"curl -X PATCH https://stride.example.com/api/tasks/42/complete -H \"Authorization: Bearer test_token\""}}'
     echo "$COMPLETE_JSON" | CLAUDE_PROJECT_DIR="$PWD" PATH="$STUB_DIR:$PATH" bash "$HOOK_SCRIPT" pre > /dev/null 2>&1
   )
@@ -1853,6 +1867,7 @@ echo "ran"
 ```
 STRIDE
     printf "TASK_ID='42'\nTASK_BASE_REF='%s'\n" "$BASE" > .stride-env-cache
+    write_auth .
     COMPLETE_JSON='{"tool_input":{"command":"curl -X PATCH https://stride.example.com/api/tasks/42/complete -H \"Authorization: Bearer tok\""}}'
     echo "$COMPLETE_JSON" | CLAUDE_PROJECT_DIR="$PWD" PATH="$STUB_DIR:$PATH" bash "$HOOK_SCRIPT" pre > /dev/null 2>&1
   )
@@ -1888,6 +1903,7 @@ STRIDE
   (
     cd "$FAIL_DIR" || exit 1
     setup_put_repo "$FAIL_DIR" > /dev/null 2>&1 || exit 1
+    write_auth .
     COMPLETE_JSON='{"tool_input":{"command":"curl -X PATCH https://stride.example.com/api/tasks/42/complete -H \"Authorization: Bearer tok\""}}'
     echo "$COMPLETE_JSON" | CLAUDE_PROJECT_DIR="$PWD" PATH="$STUB_DIR:$PATH" bash "$HOOK_SCRIPT" pre > /dev/null 2>&1
   )
@@ -1916,6 +1932,7 @@ STRIDE
     HOOK_NAME=after_doing
     TASK_ID=42
     TASK_BASE_REF=abc
+    write_auth .
     COMMAND='curl -X PATCH https://stride.example.com/api/tasks/42/complete -H "Authorization: Bearer tok"'
     PROJECT_DIR="$NOJQ_DIR"
     PATH="$NOJQ_STUB:$PATH"
@@ -1988,9 +2005,9 @@ fi
 # ============================================================
 # Test Group 10: D54 changed_files credential resolution
 # ============================================================
-# resolve_stride_api_url / resolve_stride_api_token read $PROJECT_DIR/.stride_auth.md
-# as the PRIMARY source (production "**API Token:**" line, deliberately NOT the
-# "**Local API Token:**" line), falling back to the $COMMAND literals. The token
+# stride_heartbeat_auth_url / stride_heartbeat_auth_token read $PROJECT_DIR/.stride_auth.md
+# and nothing else (the production "**API Token:**" line, never the
+# "**Local API Token:**" line, and never the text of $COMMAND). The token
 # must never be logged. Sourcing the hook script with no PHASE defines the
 # functions without running the main flow (see the early-return guard).
 echo ""
@@ -2008,7 +2025,7 @@ RESULT=$(
   # shellcheck disable=SC1090
   source "$HOOK_SCRIPT" 2>/dev/null || true
   PROJECT_DIR="$D54_DIR"; COMMAND=''
-  resolve_stride_api_token
+  stride_heartbeat_auth_token
 )
 assert_eq "10a: token resolved from .stride_auth.md (production line)" \
   "NOT-A-REAL-TOKEN-production" "$RESULT"
@@ -2016,7 +2033,7 @@ RESULT=$(
   # shellcheck disable=SC1090
   source "$HOOK_SCRIPT" 2>/dev/null || true
   PROJECT_DIR="$D54_DIR"; COMMAND=''
-  resolve_stride_api_url
+  stride_heartbeat_auth_url
 )
 assert_eq "10a: URL resolved from .stride_auth.md" \
   "https://www.stridelikeaboss.com" "$RESULT"
@@ -2026,7 +2043,7 @@ RESULT=$(
   # shellcheck disable=SC1090
   source "$HOOK_SCRIPT" 2>/dev/null || true
   PROJECT_DIR="$D54_DIR"; COMMAND=''
-  resolve_stride_api_token
+  stride_heartbeat_auth_token
 )
 if [ "$RESULT" = "NOT-A-REAL-TOKEN-local-only" ]; then
   echo -e "  ${RED}FAIL${RESET}: 10b: resolved the Local API Token instead of the production token"
@@ -2046,29 +2063,21 @@ RESULT=$(
   # shellcheck disable=SC1090
   source "$HOOK_SCRIPT" 2>/dev/null || true
   PROJECT_DIR="$LOCAL_DIR"; COMMAND=''
-  resolve_stride_api_token
+  stride_heartbeat_auth_token
 )
 assert_eq "10c: only Local API Token present → empty token" "" "$RESULT"
 rm -rf "$LOCAL_DIR"
 
-# 10d: no auth file → fall back to the $COMMAND literals
+# 10d: no auth file → nothing is taken from the text of the command (D603)
 NOAUTH_DIR=$(mktemp -d)
 RESULT=$(
   # shellcheck disable=SC1090
   source "$HOOK_SCRIPT" 2>/dev/null || true
   PROJECT_DIR="$NOAUTH_DIR"
-  COMMAND='curl -X PATCH https://stride.example.com/api/tasks/42/complete -H "Authorization: Bearer cmd_fallback_token"'
-  resolve_stride_api_token
+  COMMAND='curl -X PATCH https://stride.example.com/api/tasks/42/complete -H "Authorization: Bearer cmd_literal_token"'
+  printf '%s|%s' "$(stride_heartbeat_auth_url)" "$(stride_heartbeat_auth_token)"
 )
-assert_eq "10d: token falls back to \$COMMAND literal" "cmd_fallback_token" "$RESULT"
-RESULT=$(
-  # shellcheck disable=SC1090
-  source "$HOOK_SCRIPT" 2>/dev/null || true
-  PROJECT_DIR="$NOAUTH_DIR"
-  COMMAND='curl -X PATCH https://stride.example.com/api/tasks/42/complete -H "Authorization: Bearer cmd_fallback_token"'
-  resolve_stride_api_url
-)
-assert_eq "10d: URL falls back to \$COMMAND literal" "https://stride.example.com" "$RESULT"
+assert_eq "10d: no auth file → neither value comes from the command" "|" "$RESULT"
 rm -rf "$NOAUTH_DIR"
 
 # 10e: shell-variable command + NO auth file → both empty (PUT silently skipped,
@@ -2079,7 +2088,7 @@ RESULT=$(
   source "$HOOK_SCRIPT" 2>/dev/null || true
   PROJECT_DIR="$SHELLVAR_DIR"
   COMMAND='curl -X PATCH "$STRIDE_API_URL/api/tasks/42/complete" -H "Authorization: Bearer $STRIDE_API_TOKEN"'
-  printf '%s|%s' "$(resolve_stride_api_url)" "$(resolve_stride_api_token)"
+  printf '%s|%s' "$(stride_heartbeat_auth_url)" "$(stride_heartbeat_auth_token)"
 )
 assert_eq "10e: shell-variable command + no auth file → no URL/token (PUT skipped)" "|" "$RESULT"
 rm -rf "$SHELLVAR_DIR"
@@ -2095,7 +2104,7 @@ RESULT=$(
   source "$HOOK_SCRIPT" 2>/dev/null || true
   PROJECT_DIR="$SHELLVAR_AUTH_DIR"
   COMMAND='curl -X PATCH "$STRIDE_API_URL/api/tasks/42/complete" -H "Authorization: Bearer $STRIDE_API_TOKEN"'
-  printf '%s|%s' "$(resolve_stride_api_url)" "$(resolve_stride_api_token)"
+  printf '%s|%s' "$(stride_heartbeat_auth_url)" "$(stride_heartbeat_auth_token)"
 )
 assert_eq "10f: shell-variable command + auth file → auth-file URL+token win" \
   "https://www.stridelikeaboss.com|NOT-A-REAL-TOKEN-production" "$RESULT"
@@ -2112,7 +2121,7 @@ LOG_STDERR=$(mktemp)
   # shellcheck disable=SC1090
   source "$HOOK_SCRIPT" 2>/dev/null || true
   PROJECT_DIR="$LOG_DIR"; COMMAND=''
-  resolve_stride_api_token
+  stride_heartbeat_auth_token
 ) > /dev/null 2>"$LOG_STDERR"
 if grep -q 'NOT-A-REAL-TOKEN-secret' "$LOG_STDERR"; then
   echo -e "  ${RED}FAIL${RESET}: 10g: token leaked to stderr"
@@ -2168,6 +2177,7 @@ else
     echo v2 > f.txt; git add f.txt > /dev/null; git commit -q -m v2
     printf '## after_doing\n```bash\nprintf '\''CMD\\n'\'' >> "%s"\n```\n' "$EC_ORDER" > .stride.md
     printf "TASK_ID='42'\nTASK_BASE_REF='%s'\n" "$EC_BASE" > .stride-env-cache
+    write_auth .
     J='{"tool_input":{"command":"curl -X PATCH https://stride.example.com/api/tasks/42/complete -H \"Authorization: Bearer tok\""}}'
     echo "$J" | CLAUDE_PROJECT_DIR="$PWD" PATH="$EC_STUB:$PATH" bash "$HOOK_SCRIPT" pre > /dev/null 2>&1
   )
@@ -2189,6 +2199,7 @@ else
     echo v2 > f.txt; git add f.txt > /dev/null; git commit -q -m v2
     printf '## after_doing\n```bash\necho ran\n```\n' > .stride.md
     printf "TASK_ID='42'\nTASK_BASE_REF='%s'\n" "$ST_BASE" > .stride-env-cache
+    write_auth .
     J='{"tool_input":{"command":"curl -X PATCH https://stride.example.com/api/tasks/42/complete -H \"Authorization: Bearer NOT-A-REAL-TOKEN-secret\""}}'
     echo "$J" | CLAUDE_PROJECT_DIR="$PWD" PATH="$ST_STUB:$PATH" bash "$HOOK_SCRIPT" pre > /dev/null 2>&1
   )
@@ -2229,6 +2240,7 @@ else
       echo v2 > f.txt; git add f.txt > /dev/null; git commit -q -m v2
       printf '## before_review\n```bash\n```\n' > .stride.md
       printf "TASK_ID='42'\nTASK_BASE_REF='%s'\n" "$base" > .stride-env-cache
+      write_auth .
       printf '[]\n' > .stride-changed-files.json
       [ -n "$state_contents" ] && printf '%s\n' "$state_contents" > .stride-diff-upload-state
       J='{"tool_input":{"command":"curl -X PATCH https://stride.example.com/api/tasks/42/complete -H \"Authorization: Bearer tok\""}}'
@@ -2276,6 +2288,7 @@ http_code=200"
     echo v2 > f.txt; git add f.txt > /dev/null; git commit -q -m v2
     printf '## before_review\n```bash\n```\n' > .stride.md
     printf "TASK_ID='42'\nTASK_BASE_REF='%s'\n" "$FL_BASE" > .stride-env-cache
+    write_auth .
     printf '[]\n' > .stride-changed-files.json
   )
   # Terminal-failure run (500 stub); capture stderr, keep stdout muted.
@@ -2871,6 +2884,7 @@ STRIDE
   (
     cd "$D142_ROOT/cloneA" || exit 1
     echo "task work" > task.txt
+    write_auth .
     D142_COMPLETE='{"tool_input":{"command":"curl -X PATCH https://stride.example.com/api/tasks/142/complete -H \"Authorization: Bearer tok\""}}'
     echo "$D142_COMPLETE" | CLAUDE_PROJECT_DIR="$PWD" PATH="$D142_STUB:$PATH" bash "$HOOK_SCRIPT" pre > /dev/null 2>&1
   )
@@ -3066,6 +3080,7 @@ git push -q origin main
 ```
 STRIDE
     printf "TASK_ID='55'\nTASK_BASE_REF='%s'\n" "$(cat base.ref)" > .stride-env-cache
+    write_auth .
     D142_PUSH_COMPLETE='{"tool_input":{"command":"curl -X PATCH https://stride.example.com/api/tasks/55/complete -H \"Authorization: Bearer tok\""}}'
     echo "$D142_PUSH_COMPLETE" | CLAUDE_PROJECT_DIR="$PWD" PATH="$D142_PUSH_STUB:$PATH" bash "$HOOK_SCRIPT" pre > /dev/null 2>&1
   )
@@ -3118,6 +3133,7 @@ echo "gate ran"
 ```
 STRIDE
     printf "TASK_ID='56'\nTASK_BASE_REF='%s'\nTASK_BASE_REF_TRUSTED='1'\n" "$(cat base.ref)" > .stride-env-cache
+    write_auth .
     D142_PRE_COMPLETE='{"tool_input":{"command":"curl -X PATCH https://stride.example.com/api/tasks/56/complete -H \"Authorization: Bearer tok\""}}'
     echo "$D142_PRE_COMPLETE" | CLAUDE_PROJECT_DIR="$PWD" PATH="$D142_PRE_STUB:$PATH" bash "$HOOK_SCRIPT" pre > /dev/null 2>&1
   )
@@ -4047,7 +4063,7 @@ G19STUB
     "$G19_TOKEN" > "$D/.stride_auth.md"
   g19_run "$D" "$S"
   assert_eq "19ad: cleartext http to a non-loopback host permits" "" "$G19_OUT"
-  assert_contains "19ad: and names the host" "evil.example.com" "$G19_ERR"
+  assert_contains "19ad: and says why" "no API URL or token could be resolved" "$G19_ERR"
   assert_eq "19ad: and never calls the API" "absent" \
     "$([ -e "$S/curl.log" ] && echo present || echo absent)"
   assert_eq "19ad: and the token is still absent from stderr" "0" \
@@ -4062,7 +4078,8 @@ G19STUB
   # ordinary public domain, so a "127." prefix test — or a substring test for
   # "localhost" — hands it the token in cleartext. Each of these must be refused.
   for G19_URL in 'http://127.0.0.1.evil.example.com' 'http://127.evil.com' \
-                 'http://localhost.evil.example.com' 'http://evil.example.com'; do
+                 'http://localhost.evil.example.com' 'http://evil.example.com' \
+                 'http://127.0.0.5:4000' 'http://LOCALHOST:4000' 'http://localhost.:4000'; do
     D=$(g19_proj); S="$D/stub"; g19_stub "$S" "$G19_OK" 200; g19_state "$D" "W2144" false
     printf '# auth\n\n- **API URL:** `%s`\n- **API Token:** `%s`\n' \
       "$G19_URL" "$G19_TOKEN" > "$D/.stride_auth.md"
@@ -4071,8 +4088,8 @@ G19STUB
     assert_eq "19ad: and never calls the API ($G19_URL)" "absent" \
       "$([ -e "$S/curl.log" ] && echo present || echo absent)"
   done
-  # Genuine loopback forms that must keep working, or local development breaks.
-  for G19_URL in 'http://127.0.0.5:4000' 'http://LOCALHOST:4000' 'http://localhost.:4000'; do
+  # (D603) Exactly localhost or 127.0.0.1, or local development breaks.
+  for G19_URL in 'http://127.0.0.1:4000' 'http://localhost'; do
     D=$(g19_proj); S="$D/stub"; g19_stub "$S" "$G19_OK" 200; g19_state "$D" "W2144" false
     printf '# auth\n\n- **API URL:** `%s`\n- **API Token:** `%s`\n' \
       "$G19_URL" "$G19_TOKEN" > "$D/.stride_auth.md"
@@ -4133,7 +4150,7 @@ G19NUL
   # "127." prefix plus a digits-and-dots filter admits 127.0.0.1.2 and
   # 127.999.999.999 - names, not addresses, which a DNS search domain can
   # resolve to something attacker-reachable.
-  for G19_URL in 'http://127.0.0.1.2' 'http://127.999.999.999' 'http://127.0.0.256'; do
+  for G19_URL in 'http://127.0.0.1.2' 'http://127.999.999.999' 'http://127.0.0.256' 'http://127.255.255.255:4000'; do
     D=$(g19_proj); S="$D/stub"; g19_stub "$S" "$G19_OK" 200; g19_state "$D" "W2144" false
     printf '# auth\n\n- **API URL:** `%s`\n- **API Token:** `%s`\n' \
       "$G19_URL" "$G19_TOKEN" > "$D/.stride_auth.md"
@@ -4142,7 +4159,7 @@ G19NUL
     assert_eq "19ah: and never calls the API ($G19_URL)" "absent" \
       "$([ -e "$S/curl.log" ] && echo present || echo absent)"
   done
-  for G19_URL in 'http://127.0.0.1:4000' 'http://127.255.255.255:4000'; do
+  for G19_URL in 'http://127.0.0.1:4000'; do
     D=$(g19_proj); S="$D/stub"; g19_stub "$S" "$G19_OK" 200; g19_state "$D" "W2144" false
     printf '# auth\n\n- **API URL:** `%s`\n- **API Token:** `%s`\n' \
       "$G19_URL" "$G19_TOKEN" > "$D/.stride_auth.md"
@@ -4320,16 +4337,14 @@ G19NUL
     "$G19_TOKEN" > "$D/.stride_auth.md"
   g19_run "$D" "$S"
   assert_eq "19as: a non-http scheme permits" "" "$G19_OUT"
-  assert_contains "19as: at the credentials branch, one step before the scheme arm" \
+  assert_contains "19as: and stops at the credentials" \
     "no API URL or token could be resolved" "$G19_ERR"
   assert_eq "19as: and never reaches the network" "absent" \
     "$([ -e "$S/curl.log" ] && echo present || echo absent)"
   # -F, because the needle is a regex literal: pattern-matching it as a pattern
   # is how this assertion silently matched nothing on the first attempt.
   assert_eq "19as: the resolver's scheme match is case-sensitive and http(s)-only" "1" \
-    "$(grep -cF "grep -oE 'https?://" "$STOP_GATE" || true)"
-  assert_eq "19as: and the defensive scheme arm is still present" "1" \
-    "$(grep -c 'has no recognised scheme' "$STOP_GATE" || true)"
+    "$(grep -cF "grep -oE '\`https?://" "$STOP_GATE" || true)"
 
   # 19as2: the .stride-directory guard is likewise unreachable — the gate only
   # gets here after [ -f "$LOOP_STATE_FILE" ] succeeded, which implies .stride
@@ -6559,12 +6574,13 @@ fi
 # W3324): the gate sends the session's skip list as exclude= and permits when
 # the answer names a skipped task. That is no agent exemption either — the
 # running-subagent permit of stride's W3324 is not carried — so the W2467
-# record still holds.
+# record still holds. Moved again for D603 (the token off curl's arguments, no
+# write through a link), which adds no agent exemption either.
 G37_SH="$SCRIPT_DIR/stride-stop-gate.sh"
 G37_PS="$SCRIPT_DIR/stride-stop-gate.ps1"
 if command -v git >/dev/null 2>&1 && [ -f "$G37_SH" ] && [ -f "$G37_PS" ]; then
-  assert_eq "37g: stride-stop-gate.sh is unchanged" "01f4c4fdd7ee2cf3db80fff920cbedd992ad000f" "$(git hash-object "$G37_SH")"
-  assert_eq "37g: stride-stop-gate.ps1 is unchanged" "f0567179590d5965e6aaab05a61857996aa927ef" "$(git hash-object "$G37_PS")"
+  assert_eq "37g: stride-stop-gate.sh is unchanged" "35ae494ad69600ac216adc4e944ebc2db7946f24" "$(git hash-object "$G37_SH")"
+  assert_eq "37g: stride-stop-gate.ps1 is unchanged" "c41888bbabb40004d7fc249b7d258ec3b6dec505" "$(git hash-object "$G37_PS")"
 else
   echo "  SKIP: Test Group 37 blob pins (git or a gate half not found)"
 fi
@@ -9666,6 +9682,10 @@ else
 prev=""
 for a in "\$@"; do
   case "\$prev" in -d|--data|--data-raw) printf 'BODY:\n%s\n' "\$a" >> "$2" ;; esac
+  case "\$a" in
+    @-) cat > /dev/null ;;
+    @*) { printf 'BODY:\n'; cat "\${a#@}"; printf '\n'; } >> "$2" 2>/dev/null ;;
+  esac
   prev="\$a"
 done
 printf '%s' "$4"
@@ -10567,7 +10587,8 @@ G56MD
   assert_eq "56i: the completed marker is never written through a symlinked .stride/" "no" \
     "$(g56_has "$G56_ELSE3/.heartbeat-completed")"
   G56_BRK3="$G55_DIR/broken-56i3.sh"
-  grep -vF '[ -L "$PROJECT_DIR/.stride" ] && return 0' "$HOOK_SCRIPT" > "$G56_BRK3"
+  # (D603) stride_dir_ok refuses the link as well, so both are removed.
+  grep -vF '[ -L "$PROJECT_DIR/.stride" ] && return 0' "$HOOK_SCRIPT" | sed 's/^stride_dir_ok() {$/stride_dir_ok() { return 0/' > "$G56_BRK3"
   rm -f "$G56_ELSE3/.heartbeat-completed"
   g56_post_api "$G56_I3" complete "$(jq -nc '{data:{id:4242,identifier:"W9001",needs_review:false}}')" "$G56_BRK3"
   assert_eq "56i: break-it -- without that refusal the marker lands outside the project" "yes" \
@@ -10757,8 +10778,8 @@ G56MD
   GEMINI_SESSION_ID="gem-2" CLAUDE_SESSION_ID="$G56_SID" GEMINI_PROJECT_DIR="$G56_D" bash "$G56_BROKEN" heartbeat < /dev/null > /dev/null 2>&1
   assert_eq "56m: break-it -- with the order swapped, CLAUDE_SESSION_ID wins" "$G56_KEY" \
     "$(cmp -s "$G56_BROKEN" "$HOOK_SCRIPT" && echo UNCHANGED || { g55_wait 1 > /dev/null; g55_last '.body | fromjson | .session_key'; })"
-  # 11. Without the symlink refusal, the key is written through a planted link.
-  sed 's/^  { \[ -L "\$PROJECT_DIR\/\.stride" \] || \[ -L "\$_file" \]; } && return 0$/  :/' "$HOOK_SCRIPT" > "$G56_BROKEN"
+  # 11. Without the symlink refusals (its own and stride_dir_ok), the key is written through a planted link.
+  sed 's/^  { \[ -L "\$PROJECT_DIR\/\.stride" \] || \[ -L "\$_file" \]; } && return 0$/  :/; s/^stride_dir_ok() {$/stride_dir_ok() { return 0/' "$HOOK_SCRIPT" > "$G56_BROKEN"
   G56_L=$(g56_proj m11); rm -rf "$G56_DIR/elsewhere2" "$G56_L/.stride"; mkdir -p "$G56_DIR/elsewhere2"
   ln -s "$G56_DIR/elsewhere2" "$G56_L/.stride"
   g56_shell_call "$G56_L" pre "$G56_SID" "$G56_BROKEN"
@@ -10834,7 +10855,7 @@ G57FLOW
   G57_SKIPS='{"step":"explorer","state":"skipped","reason_code":"ran_inline","reason":"r"},{"step":"planner","state":"skipped","reason":"no code given"},{"step":"reviewer","state":"skipped","reason":"G86REASONSENTINEL"}'
   printf '%s' '{"workflow_steps":[{"name":"planner","dispatched":false,"reason":"q\"b\\n\nt\tc\u0001d\u007f/\u2028\u00e9"},{"name":"explorer","dispatched":false,"reason":"2026-12-17T10:00:00Z"}]}' > "$G57_DIR/canon.json"
   G57_CANON=$(printf '{"step":"planner","state":"skipped","reason":"q\\"b\\\\n\\nt\\tc\\u0001d\\u007f/\342\200\250\303\251"},{"step":"explorer","state":"skipped","reason":"2026-12-17T10:00:00Z"}')
-  python3 -c 'import json; print(json.dumps({"workflow_steps":[{"name":"planner","dispatched":False,"reason":"\u00e9\U0001F600"*125},{"name":"explorer","dispatched":False,"reason":"a"*200},{"name":"reviewer","dispatched":False,"reason":"b"*201}]}))' > "$G57_DIR/long.json"
+  python3 -c 'import json; print(json.dumps({"workflow_steps":[{"name":"planner","dispatched":False,"reason":"\u00e9\U0001F600"*100+" "+"\u00e9\U0001F600"*25},{"name":"explorer","dispatched":False,"reason":"a"*200},{"name":"reviewer","dispatched":False,"reason":"b"*200+" b"}]}))' > "$G57_DIR/long.json"
   jq -nc '{workflow_steps: [range(0; 30) | {name: "planner", dispatched: false, reason: "r\(.)"}]}' > "$G57_DIR/many.json"
 
   G57_CLIENT='"client":{"plugin":"stride-gemini","version":"'"$G55_VER"'"}'
@@ -10916,14 +10937,14 @@ G57FLOW
     ( set +u; set -- g57-unit; export GEMINI_PROJECT_DIR="$G57_DIR/unit"
       eval "$G57_SRC" 2>/dev/null; "${_g57_args[@]}" ) 2>/dev/null
   }
-  assert_eq "57c: stride-gemini: no hook step is ever sent, and reason_code and reason are checked and cut to 200 code points -- the skips" \
+  assert_eq "57c: stride-gemini: no hook step is ever sent, and reason_code and reason are checked, a long reason at a whole word -- the skips" \
     "$G57_SKIPS" "$(g57_fn stride_step_skipped_events "$G57_DIR/steps.json")"
   assert_eq "57c: after_doing and before_review are never among them" "0" \
     "$(g57_fn stride_step_skipped_events "$G57_DIR/steps.json" | grep -c 'after_doing\|before_review\|before_doing\|after_review')"
   assert_eq "57c: jq's escaping is stride's canon" "$G57_CANON" \
     "$(g57_fn stride_step_skipped_events "$G57_DIR/canon.json")"
   _g57_long=$(g57_fn stride_step_skipped_events "$G57_DIR/long.json")
-  assert_eq "57c: reasons are cut to 200 code points" "200 200 200" \
+  assert_eq "57c: reasons over 200 code points end at the last whole word" "200 200 200" \
     "$(printf '[%s]' "$_g57_long" | jq -r 'map(.reason | length) | map(tostring) | join(" ")')"
   assert_eq "57c: an exact 200 is sent whole and 201 is cut" "yes" \
     "$(printf '[%s]' "$_g57_long" | jq -r 'if .[1].reason == ("a" * 200) and .[2].reason == ("b" * 200) then "yes" else "no" end')"
@@ -11344,7 +11365,7 @@ G57FLOW
   assert_contains "57i: SECURITY.md says the prompt is never read" "The prompt is never read." "$(cat "$SCRIPT_DIR/../SECURITY.md")"
   assert_eq "57i: the CHANGELOG names W3333 with stride W3273 and W3274 once" "1" \
     "$(grep -c 'W3333, a port of stride W3273 and W3274' "$SCRIPT_DIR/../CHANGELOG.md")"
-  assert_eq "57i: the CHANGELOG's top release is 1.64.0, matching gemini-extension.json" "1.64.0|1.64.0" \
+  assert_eq "57i: the CHANGELOG's top release is 1.65.0, matching gemini-extension.json" "1.65.0|1.65.0" \
     "$(grep -m1 -o '^## \[[0-9.]*\]' "$SCRIPT_DIR/../CHANGELOG.md" | tr -d '#[] ')|$G55_VER"
   assert_contains "57i: the completing skill writes the outcomes file" 'slurpfile oc "$GEMINI_PROJECT_DIR/.stride/.outcomes-<IDENTIFIER>.json"' \
     "$(cat "$SCRIPT_DIR/../skills/stride-completing-tasks/SKILL.md")"
@@ -11393,7 +11414,7 @@ G57FLOW
   if cmp -s "$G57_BROKEN" "$HOOK_SCRIPT"; then _g57_bk=UNCHANGED; else g57_claim "$G57_D" 777 "$G57_BROKEN"; _g57_bk=$(g55_quiet); fi
   assert_eq "57j: break-it -- without the claim call a claim sends nothing" "0" "$_g57_bk"
   G57_BROKEN="$G57_DIR/broken-symlink.sh"
-  sed 's/^      if \[ -f "\$_f" \] && \[ ! -L "\$_f" \]; then$/      if [ -f "$_f" ]; then/' "$HOOK_SCRIPT" > "$G57_BROKEN"
+  sed 's/^      if \[ -f "\$_f" \] && \[ ! -L "\$_f" \]; then$/      if [ -f "$_f" ]; then/; s/^  stride_agent_links_clear$/  :/' "$HOOK_SCRIPT" > "$G57_BROKEN"
   g55_reset
   G57_D=$(g57_proj j7); mv "$G57_D/.stride/.outcomes-W4242.json" "$G57_DIR/j7-real.json"
   ln -s "$G57_DIR/j7-real.json" "$G57_D/.stride/.outcomes-W4242.json"

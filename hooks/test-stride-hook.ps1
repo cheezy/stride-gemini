@@ -77,6 +77,27 @@ function Invoke-HookScript {
     $tempInput = [System.IO.Path]::GetTempFileName()
     $tempOutput = [System.IO.Path]::GetTempFileName()
     $tempError = [System.IO.Path]::GetTempFileName()
+    # (D603) The hook takes the API address and token from .stride_auth.md only,
+    # never from the command. A case whose command spells out both gets a file
+    # holding the same two, unless its project already has one of its own.
+    if ($ProjectDir -and (Test-Path -LiteralPath $ProjectDir -PathType Container)) {
+        $authFile = Join-Path $ProjectDir '.stride_auth.md'
+        $authMark = '<!-- written by Invoke-HookScript -->'
+        if ((-not (Test-Path -LiteralPath $authFile) -or
+             [System.IO.File]::ReadAllText($authFile).StartsWith($authMark)) -and
+            $InputJson -match '(https?://[A-Za-z0-9._-]+(?::[0-9]+)?)/api/' ) {
+            $authUrl = $Matches[1]
+            if ($InputJson -match 'Bearer ([A-Za-z0-9._+/=-]+)') {
+                [System.IO.File]::WriteAllText($authFile, "$authMark`n- **API URL:** ``$authUrl```n- **API Token:** ``$($Matches[1])```n")
+                # Hidden from git, as a real project's is: an untracked file
+                # would count as the task's own change.
+                $exclude = Join-Path $ProjectDir '.git/info/exclude'
+                if (Test-Path -LiteralPath (Join-Path $ProjectDir '.git/info')) {
+                    Add-Content -LiteralPath $exclude -Value '.stride_auth.md'
+                }
+            }
+        }
+    }
     try {
         Set-Content -Path $tempInput -Value $InputJson -Encoding UTF8 -NoNewline
         $envArgs = @{}
@@ -782,7 +803,7 @@ echo "ran"
 Set-Content -Path (Join-Path $putSuccessProj '.stride-changed-files.json') `
     -Value '[{"path":"foo.txt","diff":"unified patch body"}]' -Encoding UTF8
 Set-Content -Path (Join-Path $putSuccessProj '.stride-env-cache') `
-    -Value "TASK_ID=99`nTASK_BASE_REF=abc" -Encoding UTF8
+    -Value "TASK_ID='99'`nTASK_BASE_REF='abc'" -Encoding UTF8
 
 $putPort = 18881
 $putFixture = Join-Path $TmpDir 'put-fixture.json'
@@ -901,7 +922,7 @@ echo "ran"
 Set-Content -Path (Join-Path $exclProj '.stride-changed-files.json') `
     -Value '[{"path":".stride-diff-upload-state","diff":"state body"},{"path":"lib/foo.ex","diff":"real patch"},{"path":"sub/.stride-changed-files.json","diff":"user file"},{"path":".stride-changed-files.json","diff":"snapshot body"}]' -Encoding UTF8
 Set-Content -Path (Join-Path $exclProj '.stride-env-cache') `
-    -Value "TASK_ID=99`nTASK_BASE_REF=abc" -Encoding UTF8
+    -Value "TASK_ID='99'`nTASK_BASE_REF='abc'" -Encoding UTF8
 
 $exclPort = 18879
 $exclFixture = Join-Path $TmpDir 'put-exclude-fixture.json'
@@ -983,7 +1004,7 @@ echo "ran"
 Set-Content -Path (Join-Path $putFailProj '.stride-changed-files.json') `
     -Value '[{"path":"foo.txt","diff":"body"}]' -Encoding UTF8
 Set-Content -Path (Join-Path $putFailProj '.stride-env-cache') `
-    -Value "TASK_ID=99`nTASK_BASE_REF=abc" -Encoding UTF8
+    -Value "TASK_ID='99'`nTASK_BASE_REF='abc'" -Encoding UTF8
 $failCmd = 'curl -X PATCH http://127.0.0.1:1/api/tasks/99/complete -H "Authorization: Bearer tok"'
 # ConvertTo-Json escapes the embedded quotes so the token survives extraction
 # and the PUT is actually attempted (and fails on the unreachable port).
@@ -1012,7 +1033,7 @@ echo "ran"
 ```
 '@ -Encoding UTF8
 Set-Content -Path (Join-Path $noSnapProj '.stride-env-cache') `
-    -Value "TASK_ID=99" -Encoding UTF8
+    -Value "TASK_ID='99'" -Encoding UTF8
 $noSnapCmd = 'curl -X PATCH http://127.0.0.1:1/api/tasks/99/complete -H "Authorization: Bearer tok"'
 $noSnapJson = "{`"tool_input`":{`"command`":`"$noSnapCmd`"}}"
 $r = Invoke-HookScript -InputJson $noSnapJson -Phase 'pre' -ProjectDir $noSnapProj
@@ -1030,7 +1051,7 @@ echo "ran"
 Set-Content -Path (Join-Path $noTokProj '.stride-changed-files.json') `
     -Value '[{"path":"foo.txt","diff":"body"}]' -Encoding UTF8
 Set-Content -Path (Join-Path $noTokProj '.stride-env-cache') `
-    -Value "TASK_ID=99" -Encoding UTF8
+    -Value "TASK_ID='99'" -Encoding UTF8
 $noTokCmd = 'curl -X PATCH http://stride.example.com/api/tasks/99/complete'
 $noTokJson = "{`"tool_input`":{`"command`":`"$noTokCmd`"}}"
 $r = Invoke-HookScript -InputJson $noTokJson -Phase 'pre' -ProjectDir $noTokProj
@@ -1051,7 +1072,7 @@ echo "ran"
 Set-Content -Path (Join-Path $noIdProj '.stride-changed-files.json') `
     -Value '[{"path":"foo.txt","diff":"body"}]' -Encoding UTF8
 Set-Content -Path (Join-Path $noIdProj '.stride-env-cache') `
-    -Value "TASK_BASE_REF=abc" -Encoding UTF8
+    -Value "TASK_BASE_REF='abc'" -Encoding UTF8
 
 $noIdPort = 18883
 $noIdFixture = Join-Path $TmpDir 'no-id-fixture.json'
@@ -1117,7 +1138,7 @@ echo "ran"
 Set-Content -Path (Join-Path $staleProj '.stride-changed-files.json') `
     -Value '[{"path":"foo.txt","diff":"body"}]' -Encoding UTF8
 Set-Content -Path (Join-Path $staleProj '.stride-env-cache') `
-    -Value "TASK_ID=111`nTASK_BASE_REF=abc" -Encoding UTF8
+    -Value "TASK_ID='111'`nTASK_BASE_REF='abc'" -Encoding UTF8
 
 $stalePort = 18885
 $staleFixture = Join-Path $TmpDir 'stale-id-fixture.json'
@@ -1212,7 +1233,7 @@ function New-SelfHealProject {
 '@ -Encoding UTF8
     Set-Content -Path (Join-Path $proj '.stride-changed-files.json') `
         -Value '[{"path":"foo.txt","diff":"body"}]' -Encoding UTF8
-    Set-Content -Path (Join-Path $proj '.stride-env-cache') -Value "TASK_ID=99" -Encoding UTF8
+    Set-Content -Path (Join-Path $proj '.stride-env-cache') -Value "TASK_ID='99'" -Encoding UTF8
     if ($State) {
         Set-Content -Path (Join-Path $proj '.stride-diff-upload-state') -Value $State -Encoding UTF8
     }
@@ -1234,7 +1255,7 @@ echo ran
 '@ -Encoding UTF8
 Set-Content -Path (Join-Path $stProj '.stride-changed-files.json') `
     -Value '[{"path":"foo.txt","diff":"body"}]' -Encoding UTF8
-Set-Content -Path (Join-Path $stProj '.stride-env-cache') -Value "TASK_ID=99" -Encoding UTF8
+Set-Content -Path (Join-Path $stProj '.stride-env-cache') -Value "TASK_ID='99'" -Encoding UTF8
 $null = Invoke-HookScript -InputJson $selfHealJson -Phase 'pre' -ProjectDir $stProj
 $stContent = ''
 $stPath = Join-Path $stProj '.stride-diff-upload-state'
@@ -1342,7 +1363,7 @@ function New-GitRepo {
     & git -C $dir add tracked.txt 2>$null | Out-Null
     & git -C $dir commit -q -m 'v2' 2>$null | Out-Null
     $putBase = (& git -C $dir rev-parse 'HEAD~1' | Out-String).Trim()
-    Set-Content -Path (Join-Path $dir '.stride-env-cache') -Value "TASK_ID=42`nTASK_BASE_REF=$putBase" -Encoding UTF8
+    Set-Content -Path (Join-Path $dir '.stride-env-cache') -Value "TASK_ID='42'`nTASK_BASE_REF='$putBase'" -Encoding UTF8
     Set-Content -Path (Join-Path $dir '.stride.md') -Value @'
 ## before_doing
 ```bash
@@ -1397,7 +1418,7 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     $r = Invoke-HookScript -InputJson $claimC -Phase 'post' -ProjectDir $brC
     Assert-Exit "10c: garbage-stdout claim exits 0" 0 $r.ExitCode
     $cacheC = Get-Content -Raw -Path (Join-Path $brC '.stride-env-cache') -ErrorAction SilentlyContinue
-    Assert-Contains "10c: garbage stdout preserves the prior TASK_ID" "TASK_ID=42" $cacheC
+    Assert-Contains "10c: garbage stdout preserves the prior TASK_ID" "TASK_ID='42'" $cacheC
     Assert-Contains "10c: garbage stdout still refreshes TASK_BASE_REF to HEAD" "TASK_BASE_REF='$headC'" $cacheC
     if (-not (Test-Path (Join-Path $brC '.stride-changed-files.json'))) {
         Write-Host "  PASS: 10c: base-ref-only refresh removes the stale snapshot" -ForegroundColor Green
@@ -1417,7 +1438,7 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     $r = Invoke-HookScript -InputJson $claimD -Phase 'post' -ProjectDir $brD
     Assert-Exit "10d: missing-persisted-file claim exits 0" 0 $r.ExitCode
     $cacheD = Get-Content -Raw -Path (Join-Path $brD '.stride-env-cache') -ErrorAction SilentlyContinue
-    Assert-Contains "10d: missing persisted file preserves the prior TASK_ID" "TASK_ID=42" $cacheD
+    Assert-Contains "10d: missing persisted file preserves the prior TASK_ID" "TASK_ID='42'" $cacheD
     Assert-Contains "10d: missing persisted file refreshes TASK_BASE_REF to HEAD" "TASK_BASE_REF='$headD'" $cacheD
 
     # 10e: a non-claim post invocation leaves TASK_BASE_REF untouched.
@@ -1427,7 +1448,7 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     $r = Invoke-HookScript -InputJson $claimE -Phase 'post' -ProjectDir $brE
     Assert-Exit "10e: complete URL exits 0" 0 $r.ExitCode
     $cacheE = Get-Content -Raw -Path (Join-Path $brE '.stride-env-cache') -ErrorAction SilentlyContinue
-    Assert-Contains "10e: complete URL leaves TASK_BASE_REF at the prior base ref" "TASK_BASE_REF=$putBaseE" $cacheE
+    Assert-Contains "10e: complete URL leaves TASK_BASE_REF at the prior base ref" "TASK_BASE_REF='$putBaseE'" $cacheE
 
     # 10f: garbage stdout in a NON-git directory writes no cache.
     $brF = Join-Path $TmpDir 'g10-nongit'
@@ -1466,7 +1487,7 @@ echo "claimed"
     $r = Invoke-HookScript -InputJson $claimG -Phase 'post' -ProjectDir $brG
     Assert-Exit "10g: non-JSON-persisted-file claim exits 0" 0 $r.ExitCode
     $cacheG = Get-Content -Raw -Path (Join-Path $brG '.stride-env-cache') -ErrorAction SilentlyContinue
-    Assert-Contains "10g: non-JSON persisted file preserves the prior TASK_ID" "TASK_ID=42" $cacheG
+    Assert-Contains "10g: non-JSON persisted file preserves the prior TASK_ID" "TASK_ID='42'" $cacheG
     Assert-Contains "10g: non-JSON persisted file refreshes TASK_BASE_REF to HEAD" "TASK_BASE_REF='$headG'" $cacheG
 
     # 10h: garbage stdout with NO pre-existing cache creates one with only
@@ -1771,7 +1792,7 @@ echo "ran"
     Set-Content -Path (Join-Path $dbProj '.stride-dirty-baseline') -Value "$preHash pre_existing.txt" -Encoding UTF8
     Set-Content -Path (Join-Path $dbProj '.stride-changed-files.json') `
         -Value '[{"path":"pre_existing.txt","diff":"pre body"},{"path":"task_file.txt","diff":"task body"}]' -Encoding UTF8
-    Set-Content -Path (Join-Path $dbProj '.stride-env-cache') -Value "TASK_ID=99`nTASK_BASE_REF=abc" -Encoding UTF8
+    Set-Content -Path (Join-Path $dbProj '.stride-env-cache') -Value "TASK_ID='99'`nTASK_BASE_REF='abc'" -Encoding UTF8
 
     $dbPort = 18893
     $dbFixture = Join-Path $TmpDir 'dirty-baseline-fixture.json'
@@ -1895,7 +1916,7 @@ git pull -q origin main
 ```
 '@ -Encoding UTF8
     Set-Content -Path (Join-Path $cloneA '.stride-env-cache') `
-        -Value "TASK_ID=OLD1`nTASK_BASE_REF=1111111111111111111111111111111111111111" -Encoding UTF8
+        -Value "TASK_ID='OLD1'`nTASK_BASE_REF='1111111111111111111111111111111111111111'" -Encoding UTF8
     $d142Claim = @{
         tool_input = @{ command = 'curl -X POST https://stride.example.com/api/tasks/claim' }
         tool_response = @{ stdout = '{"data":{"id":142,"identifier":"D142","title":"Cross clone","status":"in_progress","complexity":"medium","priority":"high"}}'; stderr = ''; interrupted = $false }
@@ -1935,7 +1956,7 @@ git pull -q origin main
     Set-Content -Path (Join-Path $crProj '.stride-changed-files.json') `
         -Value '[{"path":"tracked.txt","diff":"task work"}]' -Encoding UTF8
     Set-Content -Path (Join-Path $crProj '.stride-env-cache') `
-        -Value "TASK_ID=99`nTASK_BASE_REF=$crBase" -Encoding UTF8
+        -Value "TASK_ID='99'`nTASK_BASE_REF='$crBase'" -Encoding UTF8
     Set-Content -Path (Join-Path $crProj '.stride.md') -Value @'
 ## after_doing
 ```bash
@@ -2832,28 +2853,28 @@ Set-G15State -Dir $d -Ident 'W2144' -NeedsReview $false
     "# auth`n`n- **API URL:** ``http://evil.example.com```n- **API Token:** ``$G15Token```n")
 $r = Invoke-G15Gate -ProjectDir $d
 Assert-Eq "15ae: cleartext http to a non-loopback host permits" "" $r.Stdout.Trim()
-Assert-Contains "15ae: and names the host" "evil.example.com" $r.Stderr
+Assert-Contains "15ae: and says why" "no API URL or token could be resolved" $r.Stderr
 Assert-NotContains "15ae: and never the token" $G15Token $r.Stderr
 # Hosts that only LOOK like loopback must be refused on this half too, and for
 # the same reasons — see 19ad.
 foreach ($g15Url in @('http://127.0.0.1.evil.example.com', 'http://127.evil.com',
-                      'http://localhost.evil.example.com')) {
+                      'http://localhost.evil.example.com', 'http://127.0.0.5:4000')) {
     $d = New-G15Proj -Port (New-G15Port)
     Set-G15State -Dir $d -Ident 'W2144' -NeedsReview $false
     [System.IO.File]::WriteAllText((Join-Path $d '.stride_auth.md'),
         "# auth`n`n- **API URL:** ``$g15Url```n- **API Token:** ``$G15Token```n")
     $r = Invoke-G15Gate -ProjectDir $d
     Assert-Eq "15ae: a look-alike loopback host is refused ($g15Url)" "" $r.Stdout.Trim()
-    Assert-Contains "15ae: and refused by the URL check ($g15Url)" "cleartext http" $r.Stderr
+    Assert-Contains "15ae: and refused by the URL check ($g15Url)" "no API URL or token could be resolved" $r.Stderr
 }
-# A genuine 127.0.0.0/8 form must still pass the URL check — it fails later on
+# (D603) http to 127.0.0.1 must still pass the URL check — it fails later on
 # transport (nothing is listening), which is a different reason entirely.
 $d = New-G15Proj -Port (New-G15Port)
 Set-G15State -Dir $d -Ident 'W2144' -NeedsReview $false
 [System.IO.File]::WriteAllText((Join-Path $d '.stride_auth.md'),
-    "# auth`n`n- **API URL:** ``http://127.0.0.5:4000```n- **API Token:** ``$G15Token```n")
+    "# auth`n`n- **API URL:** ``http://127.0.0.1:4```n- **API Token:** ``$G15Token```n")
 $r = Invoke-G15Gate -ProjectDir $d
-Assert-NotContains "15ae: a genuine 127.0.0.0/8 host passes the URL check" "cleartext http" $r.Stderr
+Assert-NotContains "15ae: 127.0.0.1 passes the URL check" "no API URL or token could be resolved" $r.Stderr
 
 # 15af: a 3xx must NOT be followed. Without -MaximumRedirection 0 this half
 # would follow to a 200 and DENY where the bash half permits — and on Windows
@@ -2911,22 +2932,22 @@ Stop-G15Listener $job
 Assert-Eq "15ah: a NUL inside the identifier is refused" "" $r.Stdout.Trim()
 Assert-NotContains "15ah: and the mutated value never reaches stderr" "IGNORE.PRIOR" $r.Stderr
 
-# 15ai: the loopback allowance is a dotted quad with octets bounded 0-255 - the
-# same set as the bash half, so 127.0.0.1.2 and 127.999.999.999 are refused.
-foreach ($g15Url in @('http://127.0.0.1.2', 'http://127.999.999.999', 'http://127.0.0.256')) {
+# 15ai: (D603) http is allowed to exactly localhost and 127.0.0.1, as on the
+# bash half, so every other 127-ish host is refused.
+foreach ($g15Url in @('http://127.0.0.1.2', 'http://127.999.999.999', 'http://127.0.0.256', 'http://127.255.255.255:4000')) {
     $d = New-G15Proj -Port (New-G15Port)
     Set-G15State -Dir $d -Ident 'W2144' -NeedsReview $false
     [System.IO.File]::WriteAllText((Join-Path $d '.stride_auth.md'),
         "# auth`n`n- **API URL:** ``$g15Url```n- **API Token:** ``$G15Token```n")
     $r = Invoke-G15Gate -ProjectDir $d
-    Assert-Contains "15ai: a malformed 127-ish host is refused ($g15Url)" "cleartext http" $r.Stderr
+    Assert-Contains "15ai: a 127-ish host is refused ($g15Url)" "no API URL or token could be resolved" $r.Stderr
 }
 $d = New-G15Proj -Port (New-G15Port)
 Set-G15State -Dir $d -Ident 'W2144' -NeedsReview $false
 [System.IO.File]::WriteAllText((Join-Path $d '.stride_auth.md'),
-    "# auth`n`n- **API URL:** ``http://127.255.255.255:4000```n- **API Token:** ``$G15Token```n")
+    "# auth`n`n- **API URL:** ``http://localhost:4```n- **API Token:** ``$G15Token```n")
 $r = Invoke-G15Gate -ProjectDir $d
-Assert-NotContains "15ai: a genuine loopback address passes the URL check" "cleartext http" $r.Stderr
+Assert-NotContains "15ai: localhost passes the URL check" "no API URL or token could be resolved" $r.Stderr
 
 # 15aj: a MULTI-DOCUMENT response body is refused. ConvertFrom-Json throws on
 # two concatenated objects, which is why this half was already safe — the bash
@@ -3074,14 +3095,13 @@ Set-G15State -Dir $d -Ident 'W2144' -NeedsReview $false
     "# auth`n`n- **API URL:** ``ftp://api.example.invalid```n- **API Token:** ``$G15Token```n")
 $r = Invoke-G15Gate -ProjectDir $d
 Assert-Eq "15as: a non-http scheme permits" "" $r.Stdout.Trim()
-Assert-Contains "15as: at the credentials branch, one step before the scheme arm" "no API URL or token could be resolved" $r.Stderr
+Assert-Contains "15as: and stops at the credentials" "no API URL or token could be resolved" $r.Stderr
 $g15GateTxt = Get-Content -Raw -LiteralPath $G15Gate
-Assert-Contains "15as: and the defensive scheme arm is still present" "has no recognised scheme" $g15GateTxt
 # The other half of the unreachability argument, mirroring bash 19as: the
 # resolver's own extraction is case-sensitive and http(s)-only, which is WHY the
 # scheme arm above can never be reached. Pinning only the arm would leave the
 # argument resting on an unasserted premise.
-Assert-Contains "15as: the resolver's scheme match is case-sensitive and http(s)-only"  "https?://[A-Za-z0-9._:/-]+" $g15GateTxt
+Assert-Contains "15as: the resolver takes https, or http to this computer only"  "\A(https://[A-Za-z0-9._:-]+|http://(localhost|127\.0\.0\.1)(:[0-9]+)?)" $g15GateTxt
 
 # 15as2: the .stride-directory guard, mirroring bash 19as2. Also unreachable by
 # construction - the gate only gets here after the loop-state file was found,
@@ -4555,8 +4575,8 @@ echo "br_ran"
 '@ -Encoding UTF8
     Set-Content -Path (Join-Path $dir '.stride-changed-files.json') `
         -Value '[{"path":"foo.txt","diff":"unified patch body"}]' -Encoding UTF8
-    $cache = "TASK_ID=$CacheTaskId`nTASK_BASE_REF=abc"
-    if ($Flag -ne 'ABSENT') { $cache += "`nTASK_NEEDS_REVIEW=$Flag" }
+    $cache = "TASK_ID='$CacheTaskId'`nTASK_BASE_REF='abc'"
+    if ($Flag -ne 'ABSENT') { $cache += "`nTASK_NEEDS_REVIEW='$Flag'" }
     Set-Content -Path (Join-Path $dir '.stride-env-cache') -Value $cache -Encoding UTF8
     return $dir
 }
@@ -5155,7 +5175,8 @@ function Invoke-G27KeyWriter {
     param([string]$Dir, [string]$Script = $HookScript)
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($Script, [ref]$null, [ref]$null)
     $defs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-        $n.Name -in @('Get-StrideSha256Hex', 'Test-StrideSessionIdOk', 'Write-StrideSessionKey') }, $true) |
+        $n.Name -in @('Get-StridePathAttribute', 'Test-StrideLink', 'Remove-StrideLink', 'Test-StrideDirOk', 'Get-StrideDir',
+            'Move-StrideStateFile', 'Write-StrideStateFile', 'Get-StrideSha256Hex', 'Test-StrideSessionIdOk', 'Write-StrideSessionKey') }, $true) |
         ForEach-Object { $_.Extent.Text }
     $f = Join-Path $g27Dir ('kw-' + [guid]::NewGuid().ToString('N') + '.ps1')
     $json = (@{ session_id = $g27Sid } | ConvertTo-Json -Compress).Replace("'", "''")
@@ -5370,16 +5391,18 @@ $g27B = $g27Src.Replace("    if (-not (Test-Path -LiteralPath (Join-Path `$Proje
 Remove-Item -Recurse -Force $g27N -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force -Path $g27N | Out-Null
 Invoke-G27KeyWriter $g27N $g27Broken
 Assert-Eq "27m: break-it -- without the .stride.md guard, a non-Stride directory gets a key" 'True' $(if ($g27B -ceq $g27Src) { 'UNCHANGED' } else { [string](Test-Path (Join-Path $g27N '.stride/.session-key')) })
-# 4. Without the reparse-point refusal, the key is written through a symlinked .stride/.
-$g27B = $g27Src.Replace("if (`$item -and (`$item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }", '')
+# 4. Without the reparse-point refusal, the key is written through a symlinked
+# .stride/. (D603) Two guards refuse one: this function's and Test-StrideDirOk.
+$g27DirOk = '    if ($a -eq -1) { return $true }'
+$g27B = $g27Src.Replace("if (`$item -and (`$item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }", '').Replace($g27DirOk, '    return $true')
 [IO.File]::WriteAllText($g27Broken, $g27B)
 $g27D = New-G27Project 'm4'; Remove-Item -Recurse -Force (Join-Path $g27D '.stride')
 $g27Else2 = Join-Path $g27Dir 'elsewhere2'; New-Item -ItemType Directory -Force -Path $g27Else2 | Out-Null
 New-Item -ItemType SymbolicLink -Path (Join-Path $g27D '.stride') -Target $g27Else2 | Out-Null
 Invoke-G27KeyWriter $g27D $g27Broken
 Assert-Eq "27m: break-it -- without the symlink refusal, the key lands outside the project" 'True' $(if ($g27B -ceq $g27Src) { 'UNCHANGED' } else { [string](Test-Path (Join-Path $g27Else2 '.session-key')) })
-# 5. Without the refusal in Write-CompletedClaim, the marker lands outside the project.
-$g27B = $g27Src.Replace("    if (`$dItem -and (`$dItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }`n", '')
+# 5. Without the refusal in Test-StrideDirOk, the marker lands outside the project.
+$g27B = $g27Src.Replace($g27DirOk, '    return $true')
 [IO.File]::WriteAllText($g27Broken, $g27B)
 Remove-Item -Force (Join-Path $g27Else3 '.heartbeat-completed') -ErrorAction SilentlyContinue
 $HookScript = $g27Broken; $null = Invoke-G27Api $g27D3 'complete' '{"data":{"id":4242,"identifier":"W9001","needs_review":false}}'; $HookScript = $g27Real
